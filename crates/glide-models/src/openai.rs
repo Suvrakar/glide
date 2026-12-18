@@ -1,4 +1,4 @@
-use crate::{b64, send_json, ModelError, ModelProvider, ModelRequest, Part, Role};
+use crate::{b64, send_json, truncate, ModelError, ModelProvider, ModelRequest, Part, Role};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -18,7 +18,7 @@ impl OpenAiCompat {
         model: impl Into<String>,
     ) -> OpenAiCompat {
         OpenAiCompat {
-            http: reqwest::Client::new(),
+            http: crate::http_client(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             model: model.into(),
@@ -49,15 +49,26 @@ pub fn build_body(model: &str, req: &ModelRequest) -> Value {
 pub fn parse_response(v: &Value) -> Result<String, ModelError> {
     let msg = &v["choices"][0]["message"];
     if msg.is_null() {
-        return Err(ModelError::BadResponse(format!("no choices: {v}")));
+        return Err(ModelError::BadResponse(format!(
+            "no choices: {}",
+            truncate(&v.to_string(), 2000)
+        )));
     }
-    if let Some(r) = msg["refusal"].as_str() {
+    if let Some(r) = msg["refusal"].as_str().filter(|r| !r.is_empty()) {
         return Err(ModelError::Refused(r.to_string()));
     }
-    msg["content"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| ModelError::BadResponse(format!("no text content: {v}")))
+    match &msg["content"] {
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(parts) => Ok(parts
+            .iter()
+            .filter(|p| p["type"].as_str() == Some("text") || p["text"].is_string())
+            .filter_map(|p| p["text"].as_str())
+            .collect()),
+        _ => Err(ModelError::BadResponse(format!(
+            "no text content: {}",
+            truncate(&v.to_string(), 2000)
+        ))),
+    }
 }
 
 #[async_trait]
@@ -125,6 +136,18 @@ mod tests {
     fn refusal_field_maps_to_refused() {
         let v = json!({"choices":[{"message":{"content":null,"refusal":"no"}}]});
         assert_eq!(parse_response(&v), Err(ModelError::Refused("no".into())));
+    }
+
+    #[test]
+    fn parses_array_of_text_parts() {
+        let v = json!({"choices":[{"message":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}]});
+        assert_eq!(parse_response(&v).unwrap(), "ab");
+    }
+
+    #[test]
+    fn empty_refusal_with_content_is_ok() {
+        let v = json!({"choices":[{"message":{"content":"ok","refusal":""}}]});
+        assert_eq!(parse_response(&v).unwrap(), "ok");
     }
 
     #[tokio::test]
