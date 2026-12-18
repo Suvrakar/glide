@@ -104,8 +104,12 @@ impl Policy {
                 let names: Vec<String> = combo.iter().map(|k| k.name()).collect();
                 return Risk::Confirm(format!("risky key combo {}", names.join("+")));
             }
-            // Enter submits forms, sends messages and runs shell commands.
-            if combo.contains(&Key::Enter) {
+            // Enter submits forms, sends messages and runs shell commands;
+            // Ctrl+M and Ctrl+J are Enter in terminals.
+            if combo.contains(&Key::Enter)
+                || covers(combo, &[Key::Ctrl, Key::Char('m')])
+                || covers(combo, &[Key::Ctrl, Key::Char('j')])
+            {
                 return Risk::Confirm("presses Enter".into());
             }
         }
@@ -293,6 +297,22 @@ mod tests {
             text: "hello".into(),
         };
         assert_eq!(p.classify("typing", &hello), Risk::Safe);
+    }
+
+    #[test]
+    fn ctrl_m_and_ctrl_j_are_enter() {
+        let p = Policy::default();
+        for c in ['m', 'j'] {
+            assert_eq!(
+                p.classify("go", &key(vec![Key::Ctrl, Key::Char(c)])),
+                Risk::Confirm("presses Enter".into()),
+                "ctrl+{c}"
+            );
+        }
+        assert_eq!(
+            p.classify("copy", &key(vec![Key::Ctrl, Key::Char('c')])),
+            Risk::Safe
+        );
     }
 
     #[test]
