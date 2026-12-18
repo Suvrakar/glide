@@ -1,7 +1,7 @@
 use crate::{CaptureError, Capturer, Frame};
 
 /// Captures the primary monitor using the `xcap` crate
-/// (X11/Wayland on Linux, DXGI/GDI on Windows, CoreGraphics on macOS).
+/// (X11 on Linux; native Wayland is not yet supported, DXGI/GDI on Windows, CoreGraphics on macOS).
 pub struct XcapCapturer;
 
 const WAYLAND_HINT: &str =

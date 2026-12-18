@@ -18,7 +18,7 @@ Requires Rust 1.89 or newer (MSRV).
 **Linux build dependencies:**
 
 ```bash
-sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev
+sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
 ```
 
 ```bash
