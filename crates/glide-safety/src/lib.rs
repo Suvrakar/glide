@@ -2,7 +2,9 @@
 mod audit;
 mod confirm;
 mod policy;
+mod sanitize;
 
 pub use audit::{AuditEntry, AuditLog};
 pub use confirm::{Confirmer, ScriptedConfirmer, TerminalConfirmer};
 pub use policy::{Policy, Risk};
+pub use sanitize::sanitize;

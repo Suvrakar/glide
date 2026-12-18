@@ -130,6 +130,11 @@ async fn run_do(
     if let Some(a) = &audit {
         eprintln!("glide: audit log {}", a.path().display());
     }
+    if dry_run {
+        eprintln!(
+            "glide: dry run: screenshots are still sent to the model; no mouse/keyboard input is performed"
+        );
+    }
     let suffix = if dry_run {
         " (dry run: no input sent)"
     } else {
@@ -149,13 +154,7 @@ async fn run_do(
         &mut real_input
     };
     let mut confirmer = TerminalConfirmer;
-    let mut on_step = |r: &StepRecord| {
-        let json = serde_json::to_string(&r.action).unwrap_or_default();
-        eprintln!(
-            "[{}] {}\n    -> {}  ({}: {})",
-            r.step, r.thought, json, r.decision, r.result
-        );
-    };
+    let mut on_step = |r: &StepRecord| eprintln!("{}", step_line(r));
     let mut agent = Agent {
         capturer: &XcapCapturer,
         input,
@@ -165,14 +164,14 @@ async fn run_do(
         audit: audit.as_mut(),
         cancel,
         options: AgentOptions {
-            max_steps: max_steps.unwrap_or(cfg.safety.max_steps),
+            max_steps: effective_max_steps(dry_run, max_steps, cfg.safety.max_steps),
             ..AgentOptions::default()
         },
         on_step: &mut on_step,
     };
     Ok(match agent.run(task).await? {
         Outcome::Done(summary) => {
-            println!("{summary}");
+            println!("{}", glide_safety::sanitize(&summary, 2000));
             0
         }
         Outcome::MaxSteps => {
@@ -184,4 +183,71 @@ async fn run_do(
             130
         }
     })
+}
+
+/// Step limit for `glide do`: an explicit --max-steps wins; a dry run defaults to 1.
+fn effective_max_steps(dry_run: bool, flag: Option<u32>, configured: u32) -> u32 {
+    match flag {
+        Some(n) => n,
+        None if dry_run => 1,
+        None => configured,
+    }
+}
+
+/// One progress line per step, with model-controlled text made terminal-safe.
+fn step_line(r: &glide_engine::StepRecord) -> String {
+    use glide_safety::sanitize;
+    let json = serde_json::to_string(&r.action).unwrap_or_default();
+    format!(
+        "[{}] {}\n    -> {}  ({}: {})",
+        r.step,
+        sanitize(&r.thought, 300),
+        sanitize(&json, 500),
+        r.decision,
+        sanitize(&r.result, 300)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glide_core::Action;
+    use glide_engine::StepRecord;
+
+    #[test]
+    fn dry_run_defaults_to_one_step() {
+        assert_eq!(effective_max_steps(true, None, 30), 1);
+        assert_eq!(effective_max_steps(true, Some(5), 30), 5);
+        assert_eq!(effective_max_steps(false, None, 30), 30);
+        assert_eq!(effective_max_steps(false, Some(7), 30), 7);
+    }
+
+    #[test]
+    fn step_line_strips_escapes_and_bidi() {
+        let r = StepRecord {
+            step: 1,
+            thought: "\x1b[2Jclick \u{202E}OK".into(),
+            action: Action::Type {
+                text: "a\x1b]0;pwn\x07b".into(),
+            },
+            decision: "allowed".into(),
+            result: "ok".into(),
+        };
+        let line = step_line(&r);
+        assert!(!line.contains('\x1b'), "{line:?}");
+        assert!(!line.contains('\u{202E}'), "{line:?}");
+        assert!(line.contains("click OK"), "{line:?}");
+    }
+
+    #[test]
+    fn step_line_truncates_long_thought() {
+        let r = StepRecord {
+            step: 1,
+            thought: "x".repeat(1000),
+            action: Action::Wait { ms: 1 },
+            decision: "allowed".into(),
+            result: "ok".into(),
+        };
+        assert!(!step_line(&r).contains(&"x".repeat(301)));
+    }
 }

@@ -3,7 +3,7 @@ use glide_capture::Capturer;
 use glide_core::Action;
 use glide_input::InputDriver;
 use glide_models::{Message, ModelError, ModelProvider, ModelRequest, Part};
-use glide_safety::{AuditEntry, AuditLog, Confirmer, Policy, Risk};
+use glide_safety::{sanitize, AuditEntry, AuditLog, Confirmer, Policy, Risk};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,21 +62,6 @@ pub struct Agent<'a> {
     pub cancel: Arc<AtomicBool>,
     pub options: AgentOptions,
     pub on_step: &'a mut dyn FnMut(&StepRecord),
-}
-
-/// Replace control characters with spaces and truncate to `max` chars (plus "…").
-fn sanitize(s: &str, max: usize) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if cleaned.chars().count() > max {
-        let mut t: String = cleaned.chars().take(max).collect();
-        t.push('…');
-        t
-    } else {
-        cleaned
-    }
 }
 
 impl Agent<'_> {
@@ -257,24 +242,5 @@ impl Agent<'_> {
             self.report(rec, &risk_label);
         }
         Ok(Outcome::MaxSteps)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::sanitize;
-
-    #[test]
-    fn sanitize_replaces_control_chars() {
-        assert_eq!(sanitize("a\nb\r\tc", 200), "a b  c");
-    }
-
-    #[test]
-    fn sanitize_truncates_on_char_boundary() {
-        let s = "é".repeat(300);
-        let out = sanitize(&s, 200);
-        assert_eq!(out.chars().count(), 201);
-        assert!(out.ends_with('…'));
-        assert_eq!(sanitize("short", 200), "short");
     }
 }
