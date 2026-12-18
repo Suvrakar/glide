@@ -1,0 +1,14 @@
+[package]
+name = "glide-safety"
+description = "Safety policy, confirmations and audit log for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

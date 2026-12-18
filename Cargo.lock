@@ -1307,6 +1307,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glide-safety"
+version = "0.1.0"
+dependencies = [
+ "glide-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
