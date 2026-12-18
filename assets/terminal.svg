@@ -15,6 +15,6 @@
     <text x="24" y="316"><tspan fill="#7ee787">$</tspan><tspan fill="#e6edf3"> glide --dry-run key ctrl+shift+s</tspan></text>
     <text x="24" y="340" fill="#79c0ff">{"type":"key","combo":["ctrl","shift","s"]}</text>
     <text x="24" y="378"><tspan fill="#7ee787">$</tspan><tspan fill="#e6edf3"> glide do "export this invoice as PDF"</tspan></text>
-    <text x="24" y="402" fill="#d2a8ff"># coming in v0.2: the AI agent loop</text>
+    <text x="24" y="402" fill="#d2a8ff"># new in v0.2 (main branch): the AI does it for you</text>
   </g>
 </svg>
