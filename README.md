@@ -20,7 +20,7 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 > [!IMPORTANT]
 > **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux X11. Native Wayland is next, before the v0.2.0 release. Items marked 🚧 are planned.
 
-<p align="center"><img src="assets/terminal.svg" alt="Glide CLI, real v0.1 output" width="85%"></p>
+<p align="center"><img src="assets/terminal.svg" alt="Glide CLI output" width="85%"></p>
 
 ## Why Glide?
 
@@ -31,7 +31,7 @@ every click is another model call. Glide aims to fix that:
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
 - 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
-- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, app allowlists, a kill-switch hotkey and an audit log. ✅ (main branch)
+- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, Ctrl+C to stop, a step limit and an audit log. ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
 - 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
 
@@ -65,7 +65,7 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 ```
 
 > [!NOTE]
-> **Linux:** v0.1 needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
+> **Linux:** Glide currently needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
 
 Prebuilt binaries and one-line installers are coming in v1.0.
 
@@ -80,7 +80,7 @@ glide scroll -- -5                         # scroll up
 glide --dry-run key cmd+shift+4            # print the action as JSON instead of running it
 ```
 
-Every command is a typed `Action` with a stable JSON form. The AI agent loop and recorded skills will use the same format.
+Every command is a typed `Action` with a stable JSON form. The AI agent loop (`glide do`) uses the same format, and recorded skills will too.
 
 ## Let the AI drive (`glide do`)
 
@@ -92,7 +92,7 @@ glide do "open the calculator and compute 12*34"
 # Claude (default model claude-opus-5-5); sign in with `ant auth login` or set ANTHROPIC_API_KEY
 glide do "rename the files on the desktop to lowercase" --provider anthropic
 
-# Any OpenAI-compatible API: OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio
+# Any OpenAI-compatible API: OpenAI, DeepSeek, OpenRouter (for local vLLM / LM Studio, pass --base-url and any placeholder key)
 OPENAI_API_KEY=... glide do "..." --provider openai --model <vision-model>
 glide do "..." --provider openai --base-url https://api.deepseek.com/v1 --model <model>
 
@@ -106,7 +106,7 @@ glide --dry-run do "..."
 How it stays safe:
 - Before any risky step (words like *delete, send, purchase*, or keys like `alt+f4`), Glide stops and asks **you** in the terminal. The model can't answer for you.
 - **Ctrl+C** stops after the current step; press it twice to quit immediately.
-- Every step is written to an audit log (path printed at start).
+- Every step is written to an audit log (path printed at start; Glide warns if it can't create one).
 - The step limit defaults to 30 (`--max-steps`).
 
 Optional config file at `~/.config/glide/config.toml` (Linux; `glide do --help` shows the flags):
@@ -118,7 +118,7 @@ provider = "anthropic"   # ollama | openai | anthropic | gemini
 
 [safety]
 max_steps = 30
-# confirm_words = ["delete", "send", "purchase"]
+# confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
 ```
 
 ## Roadmap
