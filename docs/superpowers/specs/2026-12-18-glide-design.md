@@ -1,0 +1,147 @@
+# Glide — Design Spec
+
+**Date:** 2026-12-18
+**Status:** Approved
+**License:** MIT OR Apache-2.0
+
+## 1. Summary
+
+Glide is an open-source, cross-platform (Linux, Windows, macOS) desktop agent written in Rust. Given a natural-language command, it observes the screen, decides on actions with any AI model (cloud or local), and drives the mouse and keyboard to complete the task.
+
+Naming: the GitHub repo, binary, and brand are **Glide** (`glide` CLI). The crate name `glide` is taken on crates.io, so the published crate is **`glide-agent`**; internal crates use the `glide-*` prefix.
+
+## 2. Differentiators
+
+1. **Teach once, replay forever (Skills).** A user demonstrates a task once; Glide saves it as a human-readable YAML skill. Replays execute deterministically with zero model calls. The model is invoked only to *heal* a step whose target can no longer be found.
+2. **Accessibility-tree grounding.** Glide reads the OS accessibility tree to target real UI elements (by role/name/path) instead of only guessing pixel coordinates from screenshots. Vision is the fallback, not the only mode.
+3. **Fully offline mode.** Works end-to-end with Ollama (vision model) and local whisper.cpp speech-to-text. Nothing leaves the machine.
+4. **Model-agnostic.** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic, Gemini, Ollama.
+5. **MCP-first.** Ships a stdio MCP server so Claude Code, Codex, Cursor, etc. can drive the desktop through Glide.
+6. **Native and small.** No Electron/Chromium. Native egui overlay.
+
+## 3. Architecture
+
+Cargo workspace; each crate has one responsibility and a narrow public API.
+
+| Crate | Responsibility | Key deps |
+|---|---|---|
+| `glide-core` | Shared types: `Action`, `Observation`, `Rect`, `Point`, `ElementRef`, errors | `serde`, `thiserror` |
+| `glide-capture` | Screen/window capture → `Frame` (RGBA + metadata), PNG/JPEG encoding, downscaling | `xcap`, `image` |
+| `glide-input` | Mouse move/click/drag/scroll, key press/combos, text typing | `enigo` |
+| `glide-a11y` | Accessibility tree snapshot → `ElementTree`; element lookup by role/name/path | AT-SPI (`atspi`), UIA (`uiautomation`), AX (`accessibility-sys`) |
+| `glide-models` | `trait ModelProvider` + implementations: openai-compat, anthropic, gemini, ollama | `reqwest`, `tokio` |
+| `glide-agent` | Observe → plan → act → verify loop; prompt building; action parsing | above crates |
+| `glide-skills` | Record demonstrations, YAML skill format, deterministic replay, self-healing | `serde_yaml`, `rdev` (input hooks) |
+| `glide-safety` | Policy engine (allow/deny/confirm), app allowlist, local Confirm UI hook, audit log (JSONL), kill switch | — |
+| `glide-mcp` | stdio MCP server exposing tools: `screenshot`, `click`, `type`, `key`, `scroll`, `a11y_tree`, `run_skill`, `do_task` | `rmcp` |
+| `glide-voice` | Push-to-talk capture + local STT | `cpal`, `whisper-rs` |
+| `glide` (bin, crate `glide-agent`) | CLI (`clap`) and egui overlay app | `clap`, `eframe` |
+
+### Core types (glide-core)
+
+```rust
+pub enum Action {
+    Click { target: Target, button: MouseButton, count: u8 },
+    Type { text: String },
+    Key { combo: Vec<Key> },          // e.g. [Ctrl, S]
+    Scroll { target: Option<Target>, dx: i32, dy: i32 },
+    Drag { from: Target, to: Target },
+    Wait { ms: u64 },
+    Done { summary: String },
+}
+pub enum Target {
+    Point(Point),                      // absolute screen pixels
+    Element(ElementRef),               // a11y role + name + path
+}
+pub enum Risk { Safe, Confirm, Deny }
+```
+
+## 4. Data Flow
+
+**Agent task (`glide do "..."`):**
+1. `agent` captures a `Frame` (capture) and an `ElementTree` (a11y, if available).
+2. Builds a prompt: task, history, downscaled screenshot, compact element list.
+3. `ModelProvider::next_action` returns a JSON action → parsed into `Action`.
+4. `safety` classifies the action → `Safe` executes; `Confirm` blocks on the local Confirm UI (cannot be bypassed by model or MCP); `Deny` is rejected and reported to the model.
+5. `input` executes; result and a new observation are appended to history.
+6. Loop until `Done`, max-steps reached, timeout, or kill switch.
+7. Every step is written to the audit log.
+
+**Skill replay (`glide run skill.yaml`):**
+1. For each step, resolve the target: a11y element match first, then stored-image template match, then stored coordinates.
+2. If resolution fails, call the model with the step intent + current screen to heal the step; optionally write the healed step back (`--update`).
+3. Execute through the same `safety` → `input` path.
+
+**Skill format (YAML):**
+```yaml
+name: export-invoice
+description: Export current invoice as PDF
+params: { filename: string }
+steps:
+  - intent: "Open File menu"
+    action: click
+    target: { role: menu, name: "File", fallback_point: [24, 12] }
+  - intent: "Type filename"
+    action: type
+    text: "{{filename}}"
+```
+
+## 5. Error Handling
+
+- Every action has a timeout and a bounded retry (default 1 retry).
+- Model output that fails to parse gets one corrective reprompt, then the task aborts with a clear error.
+- Global kill-switch hotkey (default `Ctrl+Alt+Esc`) stops all activity immediately.
+- Max steps per task (default 50) and max cost/tokens per task (configurable).
+- Errors are typed per crate (`thiserror`) and surfaced to the CLI with actionable messages.
+- The audit log (`~/.local/share/glide/audit/*.jsonl` or the platform equivalent) records every observation summary, action, decision, and result.
+
+## 6. Configuration
+
+`~/.config/glide/config.toml` (platform equivalent via `directories`):
+```toml
+[model]
+provider = "ollama"        # openai | anthropic | gemini | ollama
+model = "qwen2.5-vl:7b"
+base_url = "http://localhost:11434"
+# api_key read from env: GLIDE_API_KEY or the provider-standard var
+
+[safety]
+confirm = ["delete", "send", "purchase", "submit"]
+allowed_apps = []          # empty = all
+max_steps = 50
+```
+
+## 7. Testing
+
+- Unit tests per crate.
+- `glide-agent` tests against a `FakeDesktop` (in-memory capture/input/a11y) and a `ScriptedProvider` (recorded model responses) for deterministic loop tests.
+- Skill replay tests use the fake desktop with moved/renamed elements to exercise healing.
+- Platform-specific crates have integration tests gated behind `--features integration`, run in CI where a display is available (Xvfb on Linux).
+- CI: GitHub Actions matrix (ubuntu, windows, macos): `fmt`, `clippy -D warnings`, `test`.
+
+## 8. Phases & Releases
+
+| Phase | Scope | Release |
+|---|---|---|
+| 0 Foundation | Workspace, CI, `glide-core`, `glide-capture`, `glide-input`, CLI `glide shot/click/type/key` | v0.1 |
+| 1 Agent | `glide-models` (4 providers), `glide-agent` loop, `glide-safety`, config, `glide do` | v0.2 |
+| 2 MCP | `glide-mcp` stdio server, docs for Claude Code/Codex/Cursor | v0.3 (first public launch) |
+| 3 Skills | `glide record`, `glide run`, self-healing replay | v0.4 (Show HN launch) |
+| 4 A11y + UI | `glide-a11y` on 3 OSes, egui overlay, Confirm dialog, hotkeys | v0.5 |
+| 5 Voice + Offline | `glide-voice`, offline preset | v0.6 |
+| 6 Polish | Install scripts, `cargo-dist` releases, docs site, community skills repo | v1.0 |
+
+Each phase gets its own implementation plan in `docs/superpowers/plans/`.
+
+## 9. Growth Requirements (part of the definition of done)
+
+- README hero: a 10-second GIF (record once → replay).
+- An honest comparison table vs Skydive and DeskDive.
+- One-line installers and prebuilt binaries from v0.3.
+- `skills/` folder of community examples; CONTRIBUTING.md; good-first-issue labels.
+
+## 10. Non-Goals (v1)
+
+- Mobile platforms.
+- Hosted/cloud service or accounts.
+- Browser-DOM automation (other tools cover this; Glide is desktop-wide).
