@@ -1,0 +1,14 @@
+[package]
+name = "glide-input"
+description = "Mouse and keyboard control for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+thiserror.workspace = true
+enigo.workspace = true
