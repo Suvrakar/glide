@@ -15,7 +15,7 @@ pub enum Provider {
     Gemini,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ModelConfig {
     pub provider: Provider,
@@ -47,12 +47,42 @@ pub struct Config {
     pub safety: SafetyConfig,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Resolved {
     pub provider: Provider,
     pub model: String,
     pub base_url: String,
     pub api_key: Option<String>,
+}
+
+fn redacted(key: &Option<String>) -> &'static str {
+    if key.is_some() {
+        "Some(\"***\")"
+    } else {
+        "None"
+    }
+}
+
+impl std::fmt::Debug for ModelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelConfig")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key", &format_args!("{}", redacted(&self.api_key)))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolved")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key", &format_args!("{}", redacted(&self.api_key)))
+            .finish()
+    }
 }
 
 pub fn dirs() -> Option<directories::ProjectDirs> {
@@ -82,11 +112,14 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn env_key(var: &str) -> Option<String> {
+fn glide_key() -> Option<String> {
     std::env::var("GLIDE_API_KEY")
         .ok()
-        .or_else(|| std::env::var(var).ok())
         .filter(|k| !k.is_empty())
+}
+
+fn env_key(var: &str) -> Option<String> {
+    glide_key().or_else(|| std::env::var(var).ok().filter(|k| !k.is_empty()))
 }
 
 pub fn resolve(cfg: &ModelConfig) -> Result<Resolved> {
@@ -117,9 +150,7 @@ pub fn resolve(cfg: &ModelConfig) -> Result<Resolved> {
                 .clone()
                 .unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.into()),
             cfg.base_url.clone().unwrap_or_default(),
-            cfg.api_key
-                .clone()
-                .or_else(|| std::env::var("GLIDE_API_KEY").ok()),
+            cfg.api_key.clone().or_else(glide_key),
         ),
         Provider::Gemini => (
             need_model("gemini")?,
@@ -184,6 +215,22 @@ mod tests {
             base_url: None,
             api_key: None,
         }
+    }
+
+    #[test]
+    fn debug_redacts_api_key() {
+        let r = Resolved {
+            provider: Provider::Openai,
+            model: "m".into(),
+            base_url: "u".into(),
+            api_key: Some("sk-secret".into()),
+        };
+        let out = format!("{r:?}");
+        assert!(!out.contains("sk-secret"), "{out}");
+        assert!(out.contains("***"), "{out}");
+        let mut m = mc(Provider::Openai);
+        m.api_key = Some("sk-secret".into());
+        assert!(!format!("{m:?}").contains("sk-secret"));
     }
 
     #[test]

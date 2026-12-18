@@ -113,21 +113,31 @@ async fn run_do(
     })?;
 
     let mut audit = match config::dirs() {
-        Some(d) => AuditLog::create(&d.data_dir().join("audit")).ok(),
-        None => None,
+        Some(d) => match AuditLog::create(&d.data_dir().join("audit")) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("glide: WARNING: no audit log ({e}); steps will not be recorded");
+                None
+            }
+        },
+        None => {
+            eprintln!(
+                "glide: WARNING: no audit log (no home directory); steps will not be recorded"
+            );
+            None
+        }
     };
     if let Some(a) = &audit {
         eprintln!("glide: audit log {}", a.path().display());
     }
+    let suffix = if dry_run {
+        " (dry run: no input sent)"
+    } else {
+        ""
+    };
     eprintln!(
-        "glide: {:?} / {} {}",
-        resolved.provider,
-        resolved.model,
-        if dry_run {
-            "(dry run: no input sent)"
-        } else {
-            ""
-        }
+        "glide: {:?} / {}{}",
+        resolved.provider, resolved.model, suffix
     );
 
     let mut real_input;
@@ -169,6 +179,9 @@ async fn run_do(
             eprintln!("glide: stopped after the step limit without finishing");
             2
         }
-        Outcome::Cancelled => 130,
+        Outcome::Cancelled => {
+            eprintln!("glide: cancelled");
+            130
+        }
     })
 }

@@ -87,10 +87,15 @@ fn do_help_lists_provider_options() {
 
 #[test]
 fn do_with_missing_required_model_fails_cleanly() {
+    let cfg = std::env::temp_dir().join(format!("glide-empty-cfg-{}.toml", std::process::id()));
+    std::fs::write(&cfg, "").unwrap();
     glide()
-        .args(["--dry-run", "do", "x", "--provider", "openai"])
+        .args(["--dry-run", "do", "x", "--provider", "openai", "--config"])
+        .arg(&cfg)
         .env_remove("GLIDE_API_KEY")
+        .env_remove("OPENAI_API_KEY")
         .assert()
         .failure()
         .stderr(predicate::str::contains("--model"));
+    let _ = std::fs::remove_file(&cfg);
 }
