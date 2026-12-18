@@ -32,7 +32,15 @@ impl AuditLog {
     pub fn create(dir: &Path) -> io::Result<AuditLog> {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("audit-{}-{}.jsonl", now_secs(), std::process::id()));
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        // Thoughts and typed text can hold secrets: keep the log owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
         Ok(AuditLog { path, file })
     }
 
@@ -50,6 +58,17 @@ impl AuditLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("glide-audit-perm-{}", std::process::id()));
+        let log = AuditLog::create(&dir).unwrap();
+        let mode = std::fs::metadata(log.path()).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
 
     #[test]
     fn writes_one_json_line_per_entry_with_ts() {

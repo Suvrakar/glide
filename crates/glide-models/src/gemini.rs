@@ -1,4 +1,4 @@
-use crate::{b64, send_json, ModelError, ModelProvider, ModelRequest, Part, Role};
+use crate::{b64, send_json, truncate, ModelError, ModelProvider, ModelRequest, Part, Role};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -53,7 +53,12 @@ pub fn parse_response(v: &Value) -> Result<String, ModelError> {
     }
     let parts = v["candidates"][0]["content"]["parts"]
         .as_array()
-        .ok_or_else(|| ModelError::BadResponse(format!("no candidate parts: {v}")))?;
+        .ok_or_else(|| {
+            ModelError::BadResponse(format!(
+                "no candidate parts: {}",
+                truncate(&v.to_string(), 2000)
+            ))
+        })?;
     Ok(parts.iter().filter_map(|p| p["text"].as_str()).collect())
 }
 
@@ -80,6 +85,15 @@ mod tests {
     use super::*;
     use crate::Message;
     use wiremock::matchers::{header, method, path};
+
+    #[test]
+    fn bad_response_message_is_truncated() {
+        let v = json!({"junk": "x".repeat(100_000)});
+        match parse_response(&v) {
+            Err(ModelError::BadResponse(m)) => assert!(m.len() < 2100, "{}", m.len()),
+            other => panic!("expected BadResponse, got {other:?}"),
+        }
+    }
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn req() -> ModelRequest {
