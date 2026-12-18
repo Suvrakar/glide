@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="360" viewBox="0 0 1000 360">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+  <rect width="1000" height="360" rx="14" fill="#0d1117"/>
+  <g font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle">
+    <text x="500" y="38" font-size="20" font-weight="700" fill="#e6edf3">How Glide works</text>
+    <!-- loop boxes -->
+    <g font-size="15">
+      <rect x="40" y="80" width="170" height="70" rx="10" fill="#1f2937" stroke="#7dd3fc"/>
+      <text x="125" y="110" fill="#e6edf3" font-weight="600">Your command</text>
+      <text x="125" y="132" fill="#94a3b8" font-size="13">text · voice · MCP</text>
+
+      <rect x="250" y="80" width="170" height="70" rx="10" fill="#1f2937" stroke="#7dd3fc"/>
+      <text x="335" y="110" fill="#e6edf3" font-weight="600">Look</text>
+      <text x="335" y="132" fill="#94a3b8" font-size="13">screenshot + UI tree</text>
+
+      <rect x="460" y="80" width="170" height="70" rx="10" fill="#1f2937" stroke="#c084fc"/>
+      <text x="545" y="110" fill="#e6edf3" font-weight="600">Decide</text>
+      <text x="545" y="132" fill="#94a3b8" font-size="13">any model, cloud or local</text>
+
+      <rect x="670" y="80" width="170" height="70" rx="10" fill="#1f2937" stroke="#fbbf24"/>
+      <text x="755" y="110" fill="#e6edf3" font-weight="600">Safety check</text>
+      <text x="755" y="132" fill="#94a3b8" font-size="13">rules · local Confirm</text>
+
+      <rect x="670" y="200" width="170" height="70" rx="10" fill="#1f2937" stroke="#7ee787"/>
+      <text x="755" y="230" fill="#e6edf3" font-weight="600">Act</text>
+      <text x="755" y="252" fill="#94a3b8" font-size="13">mouse · keyboard</text>
+
+      <rect x="250" y="200" width="380" height="70" rx="10" fill="#1f2937" stroke="#7ee787"/>
+      <text x="440" y="230" fill="#e6edf3" font-weight="600">Verify, then repeat until done</text>
+      <text x="440" y="252" fill="#94a3b8" font-size="13">every step written to a local audit log</text>
+    </g>
+    <g stroke="#94a3b8" stroke-width="2" fill="none" marker-end="url(#a)">
+      <path d="M210 115 H246"/><path d="M420 115 H456"/><path d="M630 115 H666"/>
+      <path d="M755 150 V196"/><path d="M670 235 H634"/><path d="M335 200 V154"/>
+    </g>
+    <text x="500" y="320" font-size="14" fill="#d2a8ff">Skills: record a task once, then replay it with no model calls. The model only steps in to repair a step that broke.</text>
+  </g>
+</svg>

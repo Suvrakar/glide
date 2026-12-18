@@ -1,55 +1,111 @@
 <div align="center">
 
-# Glide
+<img src="assets/banner.svg" alt="Glide: open-source AI desktop agent in Rust" width="100%">
 
-**Open-source desktop agent. Any model. Teach once, replay forever.**
+# Glide: open-source AI desktop agent (computer-use) in Rust
 
-Linux · Windows · macOS · Rust · No Electron · MIT/Apache-2.0
+**Let any AI model use your computer.** Glide looks at your screen, decides, and clicks and types for you.
+It runs on Linux, Windows and macOS, works with cloud or **fully local** models, and (soon) learns a task once and replays it forever.
+
+[![CI](https://github.com/Suvrakar/glide/actions/workflows/ci.yml/badge.svg)](https://github.com/Suvrakar/glide/actions/workflows/ci.yml)
+[![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
+![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)
+![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
+[![GitHub stars](https://img.shields.io/github/stars/Suvrakar/glide?style=social)](https://github.com/Suvrakar/glide/stargazers)
+
+**⭐ Star the repo to follow along. Glide is being built in the open, one release at a time.**
 
 </div>
 
-> ⚠️ Early development (v0.1). Today Glide offers screen capture and input
-> primitives. The AI agent loop arrives in v0.2. See the [roadmap](#roadmap).
+> [!IMPORTANT]
+> **Status: v0.1, early development.** Today Glide ships the foundation: cross-platform screen capture and mouse and
+> keyboard control, plus a CLI. **The AI agent loop (`glide do "..."`) lands in v0.2.** Everything marked 🚧 below is
+> planned, not built yet. See the [roadmap](#roadmap).
+
+<p align="center"><img src="assets/terminal.svg" alt="Glide CLI, real v0.1 output" width="85%"></p>
+
+## Why Glide?
+
+AI "computer-use" agents are powerful, but the current options are **closed, tied to one vendor, or slow and expensive**:
+every click is another model call. Glide aims to fix that:
+
+- 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. 🚧 v0.2
+- 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
+- 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
+- 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
+- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, app allowlists, a kill-switch hotkey and an audit log. 🚧 v0.2
+- 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
+- 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
+
+<p align="center"><img src="assets/architecture.svg" alt="How Glide works: look, decide, check safety, act, verify" width="85%"></p>
+
+## How it compares
+
+| | **Glide** | Closed desktop agents (e.g. OpenAI Skydive) | Other open-source agents |
+|---|---|---|---|
+| Open source | ✅ MIT / Apache-2.0 | ❌ | ✅ |
+| Bring any model, incl. local Ollama | 🚧 v0.2 | ❌ single vendor | varies |
+| Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
+| Accessibility-tree element targeting | 🚧 v0.5 | varies | rare |
+| MCP server | 🚧 v0.3 | ❌ | some |
+| Native binary, no Electron | ✅ | varies | varies |
+
+*The comparison reflects our understanding as of December 2026. Corrections are welcome via issues.*
 
 ## Install (from source)
 
-Requires Rust 1.89 or newer (MSRV).
+Requires **Rust 1.89+**.
 
-**Linux build dependencies:**
+**Linux build dependencies (Debian/Ubuntu):**
 
 ```bash
 sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
 ```
 
 ```bash
-cargo install --locked --git https://github.com/suvrakar/glide glide-agent
+cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 ```
 
-Linux: v0.1 requires an X11 session. Native Wayland (GNOME/KDE default) capture and input are planned before v0.2.
+> [!NOTE]
+> **Linux:** v0.1 needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
 
-## Usage
+Prebuilt binaries and one-line installers are coming in v1.0.
+
+## Usage (v0.1)
 
 ```bash
-glide shot -o screen.png --max-side 1280   # screenshot
-glide click 640 360 --double               # double-click
-glide type "hello world"
-glide key ctrl+s
+glide shot -o screen.png --max-side 1280   # screenshot of the primary monitor
+glide click 640 360 --double               # double-click at x=640, y=360
+glide type "hello world"                   # type text
+glide key ctrl+s                           # key combos: ctrl, shift, alt, cmd/meta, f1-f12, enter, ...
 glide scroll -- -5                         # scroll up
-glide --dry-run key cmd+shift+4            # print the action as JSON, don't run it
+glide --dry-run key cmd+shift+4            # print the action as JSON instead of running it
 ```
+
+Every command is a typed `Action` with a stable JSON form. The AI agent loop and recorded skills will use the same format.
 
 ## Roadmap
 
-| Version | Feature |
-|---|---|
-| v0.1 ✅ | Capture + input primitives, CLI |
-| v0.2 | AI agent loop: OpenAI-compatible, Anthropic, Gemini, Ollama; safety confirmations |
-| v0.3 | MCP server for Claude Code / Codex / Cursor |
-| v0.4 | **Skills**: record a task once, replay it without the model |
-| v0.5 | Accessibility-tree grounding, native overlay UI |
-| v0.6 | Voice + fully offline mode |
-| v1.0 | Installers, docs site, community skills |
+| Version | Feature | Status |
+|---|---|---|
+| v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
+| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 next |
+| v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | 🚧 |
+| v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
+| v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |
+| v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |
+| v1.0 | 📦 Installers, docs site, community skill library | 🚧 |
+
+## Contributing
+
+Contributions are very welcome, especially platform testing (Windows, macOS, Wayland), model providers and example skills.
+See [CONTRIBUTING.md](CONTRIBUTING.md). The full design is in [`docs/superpowers/specs`](docs/superpowers/specs).
+
+If Glide looks useful, **please ⭐ star the repo**. It helps more people find the project.
 
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+<sub>Keywords: AI agent, computer use, desktop automation, autonomous agent, LLM agent, AI assistant, RPA, Rust, MCP,
+Model Context Protocol, Ollama, local LLM, DeepSeek, Claude, GPT, Gemini, open-source Skydive alternative.</sub>

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#1a1240"/>
+    </linearGradient>
+    <linearGradient id="glide" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7dd3fc"/>
+      <stop offset="1" stop-color="#c084fc"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="400" fill="url(#bg)"/>
+  <!-- glide path -->
+  <path d="M820 340 C 900 300, 880 200, 980 170 S 1120 140, 1186 84" fill="none" stroke="url(#glide)" stroke-width="3" stroke-dasharray="2 10" stroke-linecap="round" opacity="0.7"/>
+  <!-- cursor -->
+  <g transform="translate(1180 60) rotate(-10)">
+    <path d="M0 0 L0 44 L11 33 L19 52 L27 48 L19 30 L34 30 Z" fill="#ffffff" stroke="#0b1020" stroke-width="2"/>
+  </g>
+  <text x="90" y="190" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="112" font-weight="800" fill="url(#glide)">Glide</text>
+  <text x="94" y="248" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="34" font-weight="600" fill="#e2e8f0">Open-source AI desktop agent in Rust</text>
+  <text x="94" y="296" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif" font-size="24" fill="#94a3b8">Any model · Runs local · Teach once, replay forever</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" fill="#cbd5e1">
+    <rect x="94" y="326" rx="8" width="96" height="34" fill="#1e293b"/><text x="112" y="349">Linux</text>
+    <rect x="200" y="326" rx="8" width="120" height="34" fill="#1e293b"/><text x="218" y="349">Windows</text>
+    <rect x="330" y="326" rx="8" width="96" height="34" fill="#1e293b"/><text x="348" y="349">macOS</text>
+    <rect x="436" y="326" rx="8" width="80" height="34" fill="#1e293b"/><text x="454" y="349">Rust</text>
+    <rect x="526" y="326" rx="8" width="70" height="34" fill="#1e293b"/><text x="544" y="349">MCP</text>
+    <rect x="606" y="326" rx="8" width="190" height="34" fill="#1e293b"/><text x="624" y="349">MIT / Apache-2.0</text>
+  </g>
+</svg>
