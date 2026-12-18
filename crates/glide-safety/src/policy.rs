@@ -1,4 +1,4 @@
-use glide_core::{parse_combo, Action, Key};
+use glide_core::{parse_combo, Action, Key, Target};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Risk {
@@ -46,14 +46,52 @@ impl Default for Policy {
     }
 }
 
+const SUFFIXES: [&str; 10] = [
+    "s", "es", "d", "ed", "ing", "ion", "ions", "ment", "ments", "al",
+];
+
+fn token_matches(token: &str, word: &str) -> bool {
+    let token = token.to_lowercase();
+    let word = word.to_lowercase();
+    if token == word {
+        return true;
+    }
+    let trimmed = word.strip_suffix('e').unwrap_or(&word);
+    for stem in [word.as_str(), trimmed] {
+        if let Some(rest) = token.strip_prefix(stem) {
+            if SUFFIXES.contains(&rest) {
+                return true;
+            }
+        }
+    }
+    // Doubled final consonant before a vowel suffix: submit -> submitted.
+    if let Some(last) = word.chars().last() {
+        for suffix in ["ed", "ing"] {
+            let doubled = format!("{word}{last}{suffix}");
+            if token == doubled {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn contains_word(haystack: &str, word: &str) -> bool {
     haystack
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.eq_ignore_ascii_case(word))
+        .any(|t| token_matches(t, word))
 }
 
-fn same_keys(a: &[Key], b: &[Key]) -> bool {
-    a.len() == b.len() && a.iter().all(|k| b.contains(k))
+/// A combo is risky if it contains every key of some risky combo.
+fn covers(combo: &[Key], risky: &[Key]) -> bool {
+    !risky.is_empty() && risky.iter().all(|k| combo.contains(k))
+}
+
+fn target_texts(t: &Target) -> Vec<&str> {
+    match t {
+        Target::Element(e) => vec![e.name.as_str(), e.role.as_str()],
+        _ => vec![],
+    }
 }
 
 impl Policy {
@@ -62,17 +100,27 @@ impl Policy {
             return Risk::Deny(e.to_string());
         }
         if let Action::Key { combo } = action {
-            if self.risky_combos.iter().any(|r| same_keys(r, combo)) {
+            if self.risky_combos.iter().any(|r| covers(combo, r)) {
                 let names: Vec<String> = combo.iter().map(|k| k.name()).collect();
                 return Risk::Confirm(format!("risky key combo {}", names.join("+")));
             }
         }
-        let typed = match action {
-            Action::Type { text } => text.as_str(),
-            _ => "",
-        };
+        let mut texts: Vec<&str> = vec![thought];
+        match action {
+            Action::Type { text } => texts.push(text.as_str()),
+            Action::Click { target, .. } => texts.extend(target_texts(target)),
+            Action::Scroll {
+                target: Some(target),
+                ..
+            } => texts.extend(target_texts(target)),
+            Action::Drag { from, to } => {
+                texts.extend(target_texts(from));
+                texts.extend(target_texts(to));
+            }
+            _ => {}
+        }
         for w in &self.confirm_words {
-            if contains_word(thought, w) || contains_word(typed, w) {
+            if texts.iter().any(|t| contains_word(t, w)) {
                 return Risk::Confirm(format!("mentions \"{w}\""));
             }
         }
@@ -158,5 +206,70 @@ mod tests {
             Policy::default().classify("spam", &a),
             Risk::Deny(_)
         ));
+    }
+
+    fn key(keys: Vec<Key>) -> Action {
+        Action::Key { combo: keys }
+    }
+
+    #[test]
+    fn padded_and_superset_combos_need_confirmation() {
+        let p = Policy::default();
+        for combo in [
+            vec![Key::Ctrl, Key::Char('w'), Key::Char('w')],
+            vec![Key::Alt, Key::Alt, Key::F(4)],
+            vec![Key::Ctrl, Key::Shift, Key::Char('w')],
+        ] {
+            assert!(
+                matches!(p.classify("close", &key(combo.clone())), Risk::Confirm(_)),
+                "{combo:?}"
+            );
+        }
+        assert_eq!(
+            p.classify("copy", &key(vec![Key::Ctrl, Key::Char('c')])),
+            Risk::Safe
+        );
+    }
+
+    fn element(role: &str, name: &str) -> Target {
+        Target::Element(glide_core::ElementRef {
+            role: role.into(),
+            name: name.into(),
+            path: vec![],
+        })
+    }
+
+    #[test]
+    fn element_targets_are_checked() {
+        let p = Policy::default();
+        let c = Action::Click {
+            target: element("button", "Delete account"),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        assert!(matches!(
+            p.classify("click the button", &c),
+            Risk::Confirm(_)
+        ));
+        let d = Action::Drag {
+            from: Target::Point(Point { x: 1, y: 1 }),
+            to: element("listitem", "Remove item"),
+        };
+        assert!(matches!(p.classify("drag it", &d), Risk::Confirm(_)));
+    }
+
+    #[test]
+    fn inflected_forms_match() {
+        let p = Policy::default();
+        for t in [
+            "deleting files",
+            "deleted files",
+            "sends mail",
+            "confirm payment",
+            "removal of x",
+            "already submitted",
+        ] {
+            assert!(matches!(p.classify(t, &click()), Risk::Confirm(_)), "{t}");
+        }
     }
 }
