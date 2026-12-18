@@ -59,9 +59,17 @@ fn dry_run_type_and_scroll() {
 
 #[test]
 fn dry_run_shot_does_not_capture() {
+    let dir = std::env::temp_dir().join(format!("glide-shot-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
     glide()
+        .current_dir(&dir)
         .args(["--dry-run", "shot", "-o", "x.png"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(r#""type":"shot""#));
+        .stdout(predicate::str::contains(r#""type":"shot""#))
+        .stdout(predicate::str::contains(r#""output":"x.png""#));
+    let created = dir.join("x.png").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!created, "dry-run must not write x.png");
 }
