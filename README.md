@@ -31,7 +31,7 @@ every click is another model call. Glide aims to fix that:
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
 - 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
-- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, Ctrl+C to stop, a step limit and an audit log. ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
+- 🛡️ **Safety guardrails:** Glide asks you in the terminal before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
 - 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
 
@@ -92,22 +92,32 @@ glide do "open the calculator and compute 12*34"
 # Claude (default model claude-opus-5-5); sign in with `ant auth login` or set ANTHROPIC_API_KEY
 glide do "rename the files on the desktop to lowercase" --provider anthropic
 
-# Any OpenAI-compatible API: OpenAI, DeepSeek, OpenRouter (for local vLLM / LM Studio, pass --base-url and any placeholder key)
+# OpenAI (OPENAI_API_KEY is only sent to api.openai.com)
 OPENAI_API_KEY=... glide do "..." --provider openai --model <vision-model>
-glide do "..." --provider openai --base-url https://api.deepseek.com/v1 --model <model>
 
-# Gemini
+# Any other OpenAI-compatible API: DeepSeek, OpenRouter, vLLM, LM Studio (use any placeholder key for local servers)
+GLIDE_API_KEY=... glide do "..." --provider openai --base-url https://api.deepseek.com/v1 --model <model>
+
+# Gemini (GEMINI_API_KEY is only sent to the default Gemini endpoint)
 GEMINI_API_KEY=... glide do "..." --provider gemini --model <gemini-model>
 
-# See what it would do without touching mouse/keyboard
+# Show the first step it would take (screenshot is still sent to the model; nothing is clicked)
 glide --dry-run do "..."
 ```
 
-How it stays safe:
-- Before any risky step (words like *delete, send, purchase*, or keys like `alt+f4`), Glide stops and asks **you** in the terminal. The model can't answer for you.
+`GLIDE_API_KEY` is a key for whichever provider you chose. It takes precedence over `api_key` in the config file, which takes precedence over the provider's own variable (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`).
+
+With a cloud provider, each step's screenshot is sent to that provider. Use Ollama to keep everything local.
+
+### How it stays safe
+
+- Glide asks **you** in the terminal before any step that matches its risk heuristic: risky words (*delete, send, purchase*, ...) in the model's description of the step, in typed text or in element names; risky key combos like `alt+f4`; pressing Enter; and typed text containing a newline. The model can't answer the confirmation for you.
 - **Ctrl+C** stops after the current step; press it twice to quit immediately.
 - Every step is written to an audit log (path printed at start; Glide warns if it can't create one).
 - The step limit defaults to 30 (`--max-steps`).
+
+> [!WARNING]
+> The risk heuristic is not a guarantee. Text on the screen (a web page, an email, a chat) can try to steer the model, and a harmful step that doesn't match the heuristic runs without asking. Watch the first runs, keep `--max-steps` low, use `--dry-run`, and don't run it on screens showing untrusted content with sensitive apps open.
 
 Optional config file at `~/.config/glide/config.toml` (Linux; `glide do --help` shows the flags):
 ```toml

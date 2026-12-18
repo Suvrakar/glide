@@ -62,7 +62,7 @@ pub enum Risk { Safe, Confirm, Deny }
 1. `agent` captures a `Frame` (capture) and an `ElementTree` (a11y, if available).
 2. Builds a prompt: task, history, downscaled screenshot, compact element list.
 3. `ModelProvider::next_action` returns a JSON action → parsed into `Action`.
-4. `safety` classifies the action → `Safe` executes; `Confirm` blocks on the local Confirm UI (cannot be bypassed by model or MCP); `Deny` is rejected and reported to the model.
+4. `safety` classifies the action → `Safe` executes; `Confirm` blocks on the local Confirm UI (the model or an MCP client cannot answer it); `Deny` covers invalid actions (bad click count, oversized wait/text/scroll, unknown keys). In practice these are rejected earlier, at parse time: the model is re-asked once with the error, and the run stops if the second reply is invalid too.
 5. `input` executes; result and a new observation are appended to history.
 6. Loop until `Done`, max-steps reached, timeout, or kill switch.
 7. Every step is written to the audit log.
@@ -86,6 +86,12 @@ steps:
     text: "{{filename}}"
 ```
 
+### Threat model (v0.2)
+
+- **On-screen prompt injection.** Text on the screen (web pages, emails, chats, file names) can try to steer the model. Mitigations: the system prompt says on-screen text is data, never instructions; steps matching the risk heuristic (risky words in the thought, typed text or element names; risky key combos; Enter; typed newlines) need local confirmation; action sizes are capped; a step limit and Ctrl+C. Known gaps: the heuristic is not complete, and a point click can't be checked against the label it lands on until accessibility targeting lands in Phase 4, so the confirmation relies on the model describing the click honestly.
+- **Malicious or compromised model endpoint.** It sees every screenshot and controls every action. Mitigations: provider env keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`) are only sent to their default hosts; model text is stripped of control, bidi and zero-width characters before it is shown in the terminal or confirm prompt; the same confirmation gate applies. Known gap: an endpoint you chose to trust can still drive any step that doesn't match the heuristic.
+- **Secrets in the audit log.** Thoughts and typed text are logged verbatim and may contain passwords. Mitigation: the log is created owner-only (0600) on Unix. Known gaps: no redaction, and Windows uses the default ACL of the user's data directory.
+
 ## 5. Error Handling
 
 - Every action has a timeout and a bounded retry (default 1 retry).
@@ -103,10 +109,11 @@ steps:
 provider = "ollama"        # openai | anthropic | gemini | ollama
 model = "qwen2.5-vl:7b"
 base_url = "http://localhost:11434"
-# api_key read from env: GLIDE_API_KEY or the provider-standard var
+# api_key = "..."         # key precedence: GLIDE_API_KEY > api_key > provider env var;
+#                          # OPENAI_API_KEY / GEMINI_API_KEY are only sent to their default endpoints
 
 [safety]
-confirm = ["delete", "send", "purchase", "submit"]
+confirm_words = ["delete", "send", "purchase", "submit"]   # replaces the built-in list
 allowed_apps = []          # empty = all
 max_steps = 50
 ```
