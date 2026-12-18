@@ -25,3 +25,13 @@ enigo = "0.3"
 clap = { version = "4", features = ["derive"] }
 assert_cmd = "2"
 predicates = "3"
+glide-models = { path = "crates/glide-models", version = "0.1.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+async-trait = "0.1"
+reqwest = { version = "0.13", features = ["json"] }
+base64 = "0.23"
+wiremock = "0.6"
+anthropic = "0.2"
+toml = "1"
+directories = "6"
+ctrlc = "3"
