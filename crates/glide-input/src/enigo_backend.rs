@@ -8,9 +8,9 @@ pub struct EnigoDriver {
     enigo: Enigo,
 }
 
-pub(crate) fn map_key(k: Key) -> enigo::Key {
+pub(crate) fn map_key(k: Key) -> Result<enigo::Key, InputError> {
     use enigo::Key as E;
-    match k {
+    Ok(match k {
         Key::Ctrl => E::Control,
         Key::Shift => E::Shift,
         Key::Alt => E::Alt,
@@ -40,9 +40,19 @@ pub(crate) fn map_key(k: Key) -> enigo::Key {
         Key::F(9) => E::F9,
         Key::F(10) => E::F10,
         Key::F(11) => E::F11,
-        Key::F(_) => E::F12,
+        Key::F(12) => E::F12,
+        Key::F(n) => {
+            return Err(InputError::Unsupported(format!(
+                "function key F{n} (only F1-F12 supported)"
+            )))
+        }
         Key::Char(c) => E::Unicode(c),
-    }
+    })
+}
+
+/// Keep the first error: `a` wins over `b`.
+fn first_err(a: Result<(), InputError>, b: Result<(), InputError>) -> Result<(), InputError> {
+    a.and(b)
 }
 
 pub(crate) fn map_button(b: MouseButton) -> Button {
@@ -96,14 +106,31 @@ impl InputDriver for EnigoDriver {
             }
             Action::Type { text } => self.enigo.text(text).map_err(be)?,
             Action::Key { combo } => {
-                let keys: Vec<_> = combo.iter().map(|k| map_key(*k)).collect();
+                // Map the whole combo first so an invalid key presses nothing.
+                let keys = combo
+                    .iter()
+                    .map(|k| map_key(*k))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let (last, mods) = keys.split_last().ok_or_else(|| be("empty key combo"))?;
+                // Press modifiers one by one, tracking how many are down.
+                let mut pressed = 0;
+                let mut res = Ok(());
                 for m in mods {
-                    self.enigo.key(*m, Direction::Press).map_err(be)?;
+                    match self.enigo.key(*m, Direction::Press).map_err(be) {
+                        Ok(()) => pressed += 1,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                 }
-                let res = self.enigo.key(*last, Direction::Click).map_err(be);
-                for m in mods.iter().rev() {
-                    self.enigo.key(*m, Direction::Release).map_err(be)?;
+                if res.is_ok() {
+                    res = self.enigo.key(*last, Direction::Click).map_err(be);
+                }
+                // Always try to release every pressed modifier, newest first.
+                for m in mods[..pressed].iter().rev() {
+                    let r = self.enigo.key(*m, Direction::Release).map_err(be);
+                    res = first_err(res, r);
                 }
                 res?;
             }
@@ -119,15 +146,19 @@ impl InputDriver for EnigoDriver {
                 }
             }
             Action::Drag { from, to } => {
+                let to = point_of(to)?; // resolve before pressing anything
                 self.move_to(point_of(from)?)?;
                 self.enigo
                     .button(Button::Left, Direction::Press)
                     .map_err(be)?;
+                // The button is down: always release it, then report the first error.
                 thread::sleep(Duration::from_millis(50));
-                self.move_to(point_of(to)?)?;
-                self.enigo
+                let moved = self.move_to(to);
+                let released = self
+                    .enigo
                     .button(Button::Left, Direction::Release)
-                    .map_err(be)?;
+                    .map_err(be);
+                first_err(moved, released)?;
             }
             Action::Wait { ms } => thread::sleep(Duration::from_millis(*ms)),
             Action::Done { .. } => {}
@@ -143,10 +174,33 @@ mod tests {
 
     #[test]
     fn maps_keys() {
-        assert_eq!(map_key(Key::Ctrl), enigo::Key::Control);
-        assert_eq!(map_key(Key::Enter), enigo::Key::Return);
-        assert_eq!(map_key(Key::Char('s')), enigo::Key::Unicode('s'));
-        assert_eq!(map_key(Key::F(4)), enigo::Key::F4);
+        assert_eq!(map_key(Key::Ctrl).unwrap(), enigo::Key::Control);
+        assert_eq!(map_key(Key::Enter).unwrap(), enigo::Key::Return);
+        assert_eq!(map_key(Key::Char('s')).unwrap(), enigo::Key::Unicode('s'));
+        assert_eq!(map_key(Key::F(4)).unwrap(), enigo::Key::F4);
+    }
+
+    #[test]
+    fn rejects_out_of_range_function_keys() {
+        assert!(matches!(
+            map_key(Key::F(0)),
+            Err(InputError::Unsupported(_))
+        ));
+        assert!(matches!(
+            map_key(Key::F(13)),
+            Err(InputError::Unsupported(_))
+        ));
+        assert_eq!(map_key(Key::F(1)).unwrap(), enigo::Key::F1);
+        assert_eq!(map_key(Key::F(12)).unwrap(), enigo::Key::F12);
+    }
+
+    #[test]
+    fn first_err_keeps_the_first_error() {
+        let e = |m: &str| Err(InputError::Backend(m.into()));
+        assert!(first_err(Ok(()), Ok(())).is_ok());
+        assert!(matches!(first_err(e("a"), Ok(())), Err(InputError::Backend(m)) if m == "a"));
+        assert!(matches!(first_err(Ok(()), e("b")), Err(InputError::Backend(m)) if m == "b"));
+        assert!(matches!(first_err(e("a"), e("b")), Err(InputError::Backend(m)) if m == "a"));
     }
 
     #[test]
