@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use glide_capture::FakeCapturer;
 use glide_core::{Action, MouseButton, Point, Target};
 use glide_engine::{Agent, AgentOptions, EngineError, Outcome, StepRecord};
-use glide_input::RecordingDriver;
+use glide_input::{InputDriver, InputError, RecordingDriver};
 use glide_models::{ModelError, ModelProvider, ModelRequest, Part};
-use glide_safety::{Policy, ScriptedConfirmer};
+use glide_safety::{AuditLog, Policy, ScriptedConfirmer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -63,16 +63,34 @@ impl Harness {
         }
     }
 
-    async fn run(&mut self, model: &Scripted, max_steps: u32) -> Result<Outcome, EngineError> {
+    async fn run(
+        &mut self,
+        model: &dyn ModelProvider,
+        max_steps: u32,
+    ) -> Result<Outcome, EngineError> {
+        self.run_with(model, max_steps, None, None).await
+    }
+
+    async fn run_with(
+        &mut self,
+        model: &dyn ModelProvider,
+        max_steps: u32,
+        input: Option<&mut dyn InputDriver>,
+        audit: Option<&mut AuditLog>,
+    ) -> Result<Outcome, EngineError> {
         let steps = &mut self.steps;
         let mut on_step = |r: &StepRecord| steps.push(r.clone());
+        let input: &mut dyn InputDriver = match input {
+            Some(i) => i,
+            None => &mut self.input,
+        };
         let mut agent = Agent {
             capturer: &self.capturer,
-            input: &mut self.input,
+            input,
             model,
             policy: &self.policy,
             confirmer: &mut self.confirmer,
-            audit: None,
+            audit,
             cancel: self.cancel.clone(),
             options: AgentOptions {
                 max_steps,
@@ -157,6 +175,11 @@ async fn risky_action_declined_is_not_executed() {
     h.run(&model, 10).await.unwrap();
     assert!(h.input.performed.is_empty());
     assert_eq!(h.confirmer.asked.len(), 1);
+    assert!(
+        h.confirmer.asked[0].starts_with("mentions"),
+        "{}",
+        h.confirmer.asked[0]
+    );
     assert_eq!(h.steps[0].decision, "declined by user");
 }
 
@@ -192,4 +215,95 @@ async fn stops_at_max_steps_and_on_cancel() {
     h.cancel.store(true, Ordering::SeqCst);
     assert_eq!(h.run(&model, 10).await.unwrap(), Outcome::Cancelled);
     assert!(model.requests.lock().unwrap().is_empty());
+}
+
+struct CancellingModel(Arc<AtomicBool>);
+
+#[async_trait]
+impl ModelProvider for CancellingModel {
+    fn name(&self) -> &str {
+        "cancelling"
+    }
+    async fn complete(&self, _req: &ModelRequest) -> Result<String, ModelError> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(CLICK.to_string())
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_model_call_prevents_execution() {
+    let mut h = Harness::new(vec![]);
+    let model = CancellingModel(h.cancel.clone());
+    assert_eq!(h.run(&model, 10).await.unwrap(), Outcome::Cancelled);
+    assert!(h.input.performed.is_empty());
+    let last = h.steps.last().unwrap();
+    assert_eq!(last.decision, "cancelled by user");
+    assert_eq!(last.result, "not executed");
+}
+
+#[tokio::test]
+async fn invalid_action_twice_is_bad_output_and_not_executed() {
+    // Policy::classify only denies actions that fail Action::validate, and parse_reply
+    // already validates, so Risk::Deny is unreachable through `run`; invalid actions
+    // surface as BadModelOutput instead.
+    let bad = r#"{"thought":"x","action":{"type":"click","target":{"kind":"point","x":1,"y":1},"count":9}}"#;
+    let model = Scripted::new(&[bad, bad]);
+    let mut h = Harness::new(vec![]);
+    assert!(matches!(
+        h.run(&model, 10).await,
+        Err(EngineError::BadModelOutput(_))
+    ));
+    assert!(h.input.performed.is_empty());
+}
+
+#[derive(Default)]
+struct FailingDriver {
+    calls: usize,
+}
+
+impl InputDriver for FailingDriver {
+    fn perform(&mut self, _action: &Action) -> Result<(), InputError> {
+        self.calls += 1;
+        Err(InputError::Backend("boom".into()))
+    }
+}
+
+#[tokio::test]
+async fn input_error_is_reported_and_loop_continues() {
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    let mut driver = FailingDriver::default();
+    let out = h
+        .run_with(&model, 10, Some(&mut driver), None)
+        .await
+        .unwrap();
+    assert_eq!(out, Outcome::Done("all good".into()));
+    assert_eq!(driver.calls, 1);
+    assert!(
+        h.steps[0].result.starts_with("error:"),
+        "{}",
+        h.steps[0].result
+    );
+    let reqs = model.requests.lock().unwrap();
+    let text = match &reqs[1].messages[0].parts[0] {
+        Part::Text(t) => t.clone(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(text.contains("error:"), "{text}");
+}
+
+#[tokio::test]
+async fn writes_audit_entries() {
+    let dir = std::env::temp_dir().join(format!("glide-audit-test-{}", std::process::id()));
+    let mut log = AuditLog::create(&dir).unwrap();
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run_with(&model, 10, None, Some(&mut log)).await.unwrap();
+    let content = std::fs::read_to_string(log.path()).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for l in &lines {
+        serde_json::from_str::<serde_json::Value>(l).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

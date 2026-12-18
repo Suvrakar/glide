@@ -64,6 +64,21 @@ pub struct Agent<'a> {
     pub on_step: &'a mut dyn FnMut(&StepRecord),
 }
 
+/// Replace control characters with spaces and truncate to `max` chars (plus "…").
+fn sanitize(s: &str, max: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() > max {
+        let mut t: String = cleaned.chars().take(max).collect();
+        t.push('…');
+        t
+    } else {
+        cleaned
+    }
+}
+
 impl Agent<'_> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
@@ -183,13 +198,36 @@ impl Agent<'_> {
                 Risk::Deny(r) => (format!("denied: {r}"), false),
                 Risk::Confirm(r) => {
                     let json = serde_json::to_string(&action).unwrap_or_default();
-                    if self.confirmer.confirm(&format!("{thought} — {json} ({r})")) {
+                    let said = sanitize(&thought, 200);
+                    if self
+                        .confirmer
+                        .confirm(&format!("{r}\n   action: {json}\n   model says: {said}"))
+                    {
                         ("confirmed".to_string(), true)
                     } else {
                         ("declined by user".to_string(), false)
                     }
                 }
             };
+
+            if execute && self.cancelled() {
+                let risk_label = match &risk {
+                    Risk::Safe => "safe".to_string(),
+                    Risk::Confirm(r) => format!("confirm: {r}"),
+                    Risk::Deny(r) => format!("deny: {r}"),
+                };
+                self.report(
+                    StepRecord {
+                        step,
+                        thought,
+                        action,
+                        decision: "cancelled by user".into(),
+                        result: "not executed".into(),
+                    },
+                    &risk_label,
+                );
+                return Ok(Outcome::Cancelled);
+            }
 
             let result = if !execute {
                 "not executed".to_string()
@@ -219,5 +257,24 @@ impl Agent<'_> {
             self.report(rec, &risk_label);
         }
         Ok(Outcome::MaxSteps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize;
+
+    #[test]
+    fn sanitize_replaces_control_chars() {
+        assert_eq!(sanitize("a\nb\r\tc", 200), "a b  c");
+    }
+
+    #[test]
+    fn sanitize_truncates_on_char_boundary() {
+        let s = "é".repeat(300);
+        let out = sanitize(&s, 200);
+        assert_eq!(out.chars().count(), 201);
+        assert!(out.ends_with('…'));
+        assert_eq!(sanitize("short", 200), "short");
     }
 }
