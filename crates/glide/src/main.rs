@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
         config,
     } = &cli.command
     {
-        let code = run_do(
+        let code = match run_do(
             cli.dry_run,
             task,
             *provider,
@@ -29,7 +29,17 @@ async fn main() -> Result<()> {
             *max_steps,
             config.as_deref(),
         )
-        .await?;
+        .await
+        {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                std::process::exit(1);
+            }
+        };
         std::process::exit(code);
     }
 
@@ -96,6 +106,9 @@ async fn run_do(
         cfg.model.base_url = base_url;
     }
     let resolved = config::resolve(&cfg.model)?;
+    if config::key_withheld(&cfg.model, &resolved) {
+        eprintln!("glide: not sending API key to non-local plain-http endpoint");
+    }
     let provider = config::build_provider(&resolved)?;
 
     let mut policy = Policy::default();

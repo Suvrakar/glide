@@ -173,13 +173,45 @@ pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> 
             Some(("GEMINI_API_KEY", GEMINI_BASE_URL)),
         ),
     };
-    let api_key = key(provider_env, &base_url);
+    let mut api_key = key(provider_env, &base_url);
+    if cfg.provider == Provider::Ollama && !key_safe_for_ollama(&base_url) {
+        api_key = None;
+    }
     Ok(Resolved {
         provider: cfg.provider,
         model,
         base_url,
         api_key,
     })
+}
+
+/// An Ollama key may only go over https, or to a loopback host.
+fn key_safe_for_ollama(base_url: &str) -> bool {
+    let url = base_url.trim().to_ascii_lowercase();
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if hostport.starts_with('[') {
+        hostport
+            .split_once(']')
+            .map_or("", |(h, _)| &hostport[..=h.len()])
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// True when an Ollama API key was configured but `resolve` dropped it.
+pub fn key_withheld(cfg: &ModelConfig, r: &Resolved) -> bool {
+    r.provider == Provider::Ollama
+        && r.api_key.is_none()
+        && (cfg.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            || real_env("GLIDE_API_KEY").is_some_and(|k| !k.is_empty()))
 }
 
 pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
@@ -354,6 +386,31 @@ mod tests {
             resolve_with(&m, &empty).unwrap().api_key.as_deref(),
             Some("cfg")
         );
+    }
+
+    #[test]
+    fn ollama_key_not_sent_over_remote_plain_http() {
+        let e = env(&[("GLIDE_API_KEY", "k")]);
+        let mut m = mc(Provider::Ollama);
+        m.base_url = Some("http://example.com:11434/v1".into());
+        assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
+        m.api_key = Some("cfg".into());
+        assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://[::1]:11434/v1",
+            "https://example.com/v1",
+        ] {
+            m.base_url = Some(url.into());
+            assert_eq!(
+                resolve_with(&m, &e).unwrap().api_key.as_deref(),
+                Some("k"),
+                "{url}"
+            );
+        }
+        m.base_url = Some("http://localhost.evil.com/v1".into());
+        assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
     }
 
     #[test]
