@@ -18,9 +18,7 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 </div>
 
 > [!IMPORTANT]
-> **Status: v0.1, early development.** Today Glide ships the foundation: cross-platform screen capture and mouse and
-> keyboard control, plus a CLI. **The AI agent loop (`glide do "..."`) lands in v0.2.** Everything marked 🚧 below is
-> planned, not built yet. See the [roadmap](#roadmap).
+> **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux X11. Native Wayland is next, before the v0.2.0 release. Items marked 🚧 are planned.
 
 <p align="center"><img src="assets/terminal.svg" alt="Glide CLI, real v0.1 output" width="85%"></p>
 
@@ -29,11 +27,11 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 AI "computer-use" agents are powerful, but the current options are **closed, tied to one vendor, or slow and expensive**:
 every click is another model call. Glide aims to fix that:
 
-- 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. 🚧 v0.2
+- 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. ✅ (main branch)
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
 - 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
-- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, app allowlists, a kill-switch hotkey and an audit log. 🚧 v0.2
+- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, app allowlists, a kill-switch hotkey and an audit log. ✅ (main branch)
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
 - 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
 
@@ -44,7 +42,7 @@ every click is another model call. Glide aims to fix that:
 | | **Glide** | Closed desktop agents (e.g. OpenAI Skydive) | Other open-source agents |
 |---|---|---|---|
 | Open source | ✅ MIT / Apache-2.0 | ❌ | ✅ |
-| Bring any model, incl. local Ollama | 🚧 v0.2 | ❌ single vendor | varies |
+| Bring any model, incl. local Ollama | ✅ | ❌ single vendor | varies |
 | Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
 | Accessibility-tree element targeting | 🚧 v0.5 | varies | rare |
 | MCP server | 🚧 v0.3 | ❌ | some |
@@ -84,12 +82,51 @@ glide --dry-run key cmd+shift+4            # print the action as JSON instead of
 
 Every command is a typed `Action` with a stable JSON form. The AI agent loop and recorded skills will use the same format.
 
+## Let the AI drive (`glide do`)
+
+```bash
+# 100% local with Ollama (default): needs a vision model
+ollama pull qwen2.5vl:7b
+glide do "open the calculator and compute 12*34"
+
+# Claude (default model claude-opus-5-5); sign in with `ant auth login` or set ANTHROPIC_API_KEY
+glide do "rename the files on the desktop to lowercase" --provider anthropic
+
+# Any OpenAI-compatible API: OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio
+OPENAI_API_KEY=... glide do "..." --provider openai --model <vision-model>
+glide do "..." --provider openai --base-url https://api.deepseek.com/v1 --model <model>
+
+# Gemini
+GEMINI_API_KEY=... glide do "..." --provider gemini --model <gemini-model>
+
+# See what it would do without touching mouse/keyboard
+glide --dry-run do "..."
+```
+
+How it stays safe:
+- Before any risky step (words like *delete, send, purchase*, or keys like `alt+f4`), Glide stops and asks **you** in the terminal. The model can't answer for you.
+- **Ctrl+C** stops after the current step; press it twice to quit immediately.
+- Every step is written to an audit log (path printed at start).
+- The step limit defaults to 30 (`--max-steps`).
+
+Optional config file at `~/.config/glide/config.toml` (Linux; `glide do --help` shows the flags):
+```toml
+[model]
+provider = "anthropic"   # ollama | openai | anthropic | gemini
+# model = "claude-opus-5-5"
+# base_url = "..."
+
+[safety]
+max_steps = 30
+# confirm_words = ["delete", "send", "purchase"]
+```
+
 ## Roadmap
 
 | Version | Feature | Status |
 |---|---|---|
 | v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
-| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 next |
+| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 in progress (agent loop done; Wayland next) |
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | 🚧 |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |
