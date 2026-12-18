@@ -35,3 +35,6 @@ ctrlc.workspace = true
 [dev-dependencies]
 assert_cmd.workspace = true
 predicates.workspace = true
+
+[build-dependencies]
+embed-manifest.workspace = true
