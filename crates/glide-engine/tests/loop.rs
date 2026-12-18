@@ -197,6 +197,20 @@ async fn risky_action_confirmed_is_executed() {
 }
 
 #[tokio::test]
+async fn confirm_prompt_strips_bidi_from_action_json() {
+    let typed = "{\"thought\":\"t\",\"action\":{\"type\":\"type\",\"text\":\"send \u{202E}x\"}}";
+    let model = Scripted::new(&[typed, DONE]);
+    let mut h = Harness::new(vec![false]);
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(h.confirmer.asked.len(), 1);
+    assert!(
+        !h.confirmer.asked[0].contains('\u{202E}'),
+        "{:?}",
+        h.confirmer.asked[0]
+    );
+}
+
+#[tokio::test]
 async fn wait_is_handled_by_engine_not_driver() {
     let wait = r#"{"thought":"let it load","action":{"type":"wait","ms":60}}"#;
     let model = Scripted::new(&[wait, DONE]);

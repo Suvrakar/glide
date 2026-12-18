@@ -3,7 +3,7 @@ use glide_capture::Capturer;
 use glide_core::Action;
 use glide_input::InputDriver;
 use glide_models::{Message, ModelError, ModelProvider, ModelRequest, Part};
-use glide_safety::{sanitize, AuditEntry, AuditLog, Confirmer, Policy, Risk};
+use glide_safety::{sanitize, strip_invisible, AuditEntry, AuditLog, Confirmer, Policy, Risk};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -129,7 +129,8 @@ impl Agent<'_> {
         match self.model.complete(req).await {
             Err(e) if is_transient(&e) => {
                 eprintln!(
-                    "glide: model call failed ({e}); retrying in {} ms",
+                    "glide: model call failed ({}); retrying in {} ms",
+                    sanitize(&e.to_string(), 500),
                     self.options.retry_backoff_ms
                 );
                 self.sleep_cancellable(self.options.retry_backoff_ms).await;
@@ -230,7 +231,7 @@ impl Agent<'_> {
                 Risk::Safe => ("allowed".to_string(), true),
                 Risk::Deny(r) => (format!("denied: {r}"), false),
                 Risk::Confirm(r) => {
-                    let json = serde_json::to_string(&action).unwrap_or_default();
+                    let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
                     let said = sanitize(&thought, 200);
                     if self
                         .confirmer

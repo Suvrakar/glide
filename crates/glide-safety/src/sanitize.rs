@@ -7,6 +7,18 @@ pub fn sanitize(s: &str, max: usize) -> String {
         .filter(|c| !is_bidi_or_format(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
+    truncate(cleaned, max)
+}
+
+/// Remove bidi/zero-width characters and all control characters, without
+/// truncating or substituting spaces.
+pub fn strip_invisible(s: &str) -> String {
+    s.chars()
+        .filter(|c| !is_bidi_or_format(*c) && !c.is_control())
+        .collect()
+}
+
+fn truncate(cleaned: String, max: usize) -> String {
     if cleaned.chars().count() > max {
         let mut t: String = cleaned.chars().take(max).collect();
         t.push('…');
@@ -26,7 +38,7 @@ fn is_bidi_or_format(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize;
+    use super::{sanitize, strip_invisible};
 
     #[test]
     fn replaces_control_chars() {
@@ -57,5 +69,13 @@ mod tests {
         ] {
             assert_eq!(sanitize(&format!("x{c}y"), 200), "xy", "U+{:04X}", c as u32);
         }
+    }
+
+    #[test]
+    fn strip_invisible_removes_without_truncating() {
+        assert_eq!(strip_invisible("a\u{202E}b\u{200B}c"), "abc");
+        assert_eq!(strip_invisible("a\nb\x1b"), "ab");
+        let long = "x".repeat(5000);
+        assert_eq!(strip_invisible(&long).chars().count(), 5000);
     }
 }
