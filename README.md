@@ -13,9 +13,19 @@ Linux · Windows · macOS · Rust · No Electron · MIT/Apache-2.0
 
 ## Install (from source)
 
+Requires Rust 1.89 or newer (MSRV).
+
+**Linux build dependencies:**
+
 ```bash
-cargo install --git https://github.com/OWNER/glide glide-agent
+sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev
 ```
+
+```bash
+cargo install --locked --git https://github.com/OWNER/glide glide-agent
+```
+
+Linux: v0.1 requires an X11 session. Native Wayland (GNOME/KDE default) capture and input are planned before v0.2.
 
 ## Usage
 
