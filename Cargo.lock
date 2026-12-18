@@ -981,6 +981,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glide-engine"
+version = "0.1.0"
+dependencies = [
+ "glide-capture",
+ "glide-core",
+]
+
+[[package]]
 name = "glide-input"
 version = "0.1.0"
 dependencies = [

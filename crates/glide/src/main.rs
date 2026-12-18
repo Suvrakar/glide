@@ -17,9 +17,10 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        let mut frame = XcapCapturer
+        let screen = XcapCapturer
             .capture_primary()
             .context("screen capture failed")?;
+        let mut frame = screen.frame;
         if let Some(n) = max_side {
             frame = frame.downscale_to_max(*n);
         }

@@ -1,0 +1,13 @@
+[package]
+name = "glide-engine"
+description = "Agent loop for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+glide-capture.workspace = true
