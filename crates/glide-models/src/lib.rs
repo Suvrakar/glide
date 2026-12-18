@@ -44,7 +44,7 @@ pub struct ModelRequest {
     pub messages: Vec<Message>,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ModelError {
     #[error("network error: {0}")]
     Http(String),
@@ -100,12 +100,13 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
     format!("{}…(truncated)", &s[..end])
 }
 
-/// Shared HTTP client with a request timeout.
+/// Shared HTTP client with a request timeout. 300 s leaves room for a local
+/// model (e.g. Ollama on CPU) loading on its first request.
 pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(300))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .expect("reqwest client with timeout")
 }
 
 pub(crate) fn b64(bytes: &[u8]) -> String {

@@ -14,6 +14,8 @@ pub struct AgentOptions {
     pub max_steps: u32,
     pub max_side: u32,
     pub history: usize,
+    /// Pause before the single retry of a transient model error.
+    pub retry_backoff_ms: u64,
 }
 
 impl Default for AgentOptions {
@@ -22,6 +24,7 @@ impl Default for AgentOptions {
             max_steps: 30,
             max_side: 1280,
             history: 8,
+            retry_backoff_ms: 2000,
         }
     }
 }
@@ -64,6 +67,11 @@ pub struct Agent<'a> {
     pub on_step: &'a mut dyn FnMut(&StepRecord),
 }
 
+fn is_transient(e: &ModelError) -> bool {
+    matches!(e, ModelError::Http(_))
+        || matches!(e, ModelError::Api { status, .. } if *status == 429 || *status >= 500)
+}
+
 impl Agent<'_> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
@@ -98,7 +106,7 @@ impl Agent<'_> {
             system: system.to_string(),
             messages: vec![Message::user(parts.clone())],
         };
-        let reply = self.model.complete(&req).await?;
+        let reply = self.complete(&req).await?;
         match parse_reply(&reply) {
             Ok(step) => Ok(step),
             Err(first) => {
@@ -109,9 +117,28 @@ impl Agent<'_> {
                     system: system.to_string(),
                     messages: vec![Message::user(parts)],
                 };
-                let reply = self.model.complete(&req).await?;
+                let reply = self.complete(&req).await?;
                 parse_reply(&reply).map_err(|e| EngineError::BadModelOutput(e.to_string()))
             }
+        }
+    }
+
+    /// One model call, retried once after a backoff on transient errors
+    /// (network, 429, 5xx). Cancelling during the backoff skips the retry.
+    async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
+        match self.model.complete(req).await {
+            Err(e) if is_transient(&e) => {
+                eprintln!(
+                    "glide: model call failed ({e}); retrying in {} ms",
+                    self.options.retry_backoff_ms
+                );
+                self.sleep_cancellable(self.options.retry_backoff_ms).await;
+                if self.cancelled() {
+                    return Err(e);
+                }
+                self.model.complete(req).await
+            }
+            other => other,
         }
     }
 
@@ -122,6 +149,24 @@ impl Agent<'_> {
             tokio::time::sleep(Duration::from_millis(slice)).await;
             left -= slice;
         }
+    }
+
+    /// Audit a step that failed before producing an action, then hand back the error.
+    fn fail(&mut self, step: u32, err: EngineError) -> EngineError {
+        if let Some(log) = self.audit.as_deref_mut() {
+            let entry = AuditEntry {
+                step,
+                thought: String::new(),
+                action: None,
+                risk: String::new(),
+                decision: "error".into(),
+                result: err.to_string(),
+            };
+            if let Err(e) = log.record(&entry) {
+                eprintln!("glide: audit log write failed: {e}");
+            }
+        }
+        err
     }
 
     fn report(&mut self, rec: StepRecord, risk: &str) {
@@ -147,20 +192,23 @@ impl Agent<'_> {
             if self.cancelled() {
                 return Ok(Outcome::Cancelled);
             }
-            let screen = self
-                .capturer
-                .capture_primary()
-                .map_err(|e| EngineError::Capture(e.to_string()))?;
+            let screen = match self.capturer.capture_primary() {
+                Ok(s) => s,
+                Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
+            };
             let shot = screen.frame.downscale_to_max(self.options.max_side);
             let map = ShotMap::new(&screen, shot.width, shot.height);
-            let png = shot
-                .to_png()
-                .map_err(|e| EngineError::Capture(e.to_string()))?;
+            let png = match shot.to_png() {
+                Ok(p) => p,
+                Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
+            };
             let system = system_prompt(shot.width, shot.height);
             let start = history.len().saturating_sub(self.options.history);
-            let AgentStep { thought, action } = self
-                .ask(&system, Self::task_text(task, &history[start..]), png)
-                .await?;
+            let text = Self::task_text(task, &history[start..]);
+            let AgentStep { thought, action } = match self.ask(&system, text, png).await {
+                Ok(s) => s,
+                Err(e) => return Err(self.fail(step, e)),
+            };
 
             if let Action::Done { summary } = &action {
                 let summary = summary.clone();

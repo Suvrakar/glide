@@ -49,6 +49,7 @@ struct Harness {
     confirmer: ScriptedConfirmer,
     cancel: Arc<AtomicBool>,
     steps: Vec<StepRecord>,
+    retry_backoff_ms: u64,
 }
 
 impl Harness {
@@ -60,6 +61,7 @@ impl Harness {
             confirmer: ScriptedConfirmer::new(confirm_answers),
             cancel: Arc::new(AtomicBool::new(false)),
             steps: vec![],
+            retry_backoff_ms: 0,
         }
     }
 
@@ -94,6 +96,7 @@ impl Harness {
             cancel: self.cancel.clone(),
             options: AgentOptions {
                 max_steps,
+                retry_backoff_ms: self.retry_backoff_ms,
                 ..AgentOptions::default()
             },
             on_step: &mut on_step,
@@ -306,4 +309,159 @@ async fn writes_audit_entries() {
         serde_json::from_str::<serde_json::Value>(l).unwrap();
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Returns canned results (replies or errors) in order and counts calls.
+struct ScriptedResults {
+    results: Mutex<Vec<Result<String, ModelError>>>,
+    calls: Mutex<usize>,
+    cancel_on_call: Option<Arc<AtomicBool>>,
+}
+
+impl ScriptedResults {
+    fn new(results: Vec<Result<String, ModelError>>) -> Self {
+        ScriptedResults {
+            results: Mutex::new(results.into_iter().rev().collect()),
+            calls: Mutex::new(0),
+            cancel_on_call: None,
+        }
+    }
+    fn calls(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for ScriptedResults {
+    fn name(&self) -> &str {
+        "scripted-results"
+    }
+    async fn complete(&self, _req: &ModelRequest) -> Result<String, ModelError> {
+        *self.calls.lock().unwrap() += 1;
+        if let Some(c) = &self.cancel_on_call {
+            c.store(true, Ordering::SeqCst);
+        }
+        self.results
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or(Err(ModelError::BadResponse("script exhausted".into())))
+    }
+}
+
+fn api(status: u16) -> Result<String, ModelError> {
+    Err(ModelError::Api {
+        status,
+        body: "x".into(),
+    })
+}
+
+#[tokio::test]
+async fn retries_once_on_transient_model_errors() {
+    for first in [
+        api(503),
+        api(500),
+        api(429),
+        Err(ModelError::Http("reset".into())),
+    ] {
+        let model = ScriptedResults::new(vec![first.clone(), Ok(DONE.into())]);
+        let mut h = Harness::new(vec![]);
+        assert_eq!(
+            h.run(&model, 10).await.unwrap(),
+            Outcome::Done("all good".into()),
+            "{first:?}"
+        );
+        assert_eq!(model.calls(), 2);
+    }
+}
+
+#[tokio::test]
+async fn retries_only_once() {
+    let model = ScriptedResults::new(vec![api(503), api(503), Ok(DONE.into())]);
+    let mut h = Harness::new(vec![]);
+    assert!(matches!(
+        h.run(&model, 10).await,
+        Err(EngineError::Model(ModelError::Api { status: 503, .. }))
+    ));
+    assert_eq!(model.calls(), 2);
+}
+
+#[tokio::test]
+async fn does_not_retry_permanent_errors() {
+    for first in [
+        api(400),
+        api(401),
+        Err(ModelError::Refused("no".into())),
+        Err(ModelError::BadResponse("?".into())),
+    ] {
+        let model = ScriptedResults::new(vec![first.clone(), Ok(DONE.into())]);
+        let mut h = Harness::new(vec![]);
+        assert!(h.run(&model, 10).await.is_err(), "{first:?}");
+        assert_eq!(model.calls(), 1, "{first:?}");
+    }
+}
+
+#[tokio::test]
+async fn cancel_during_retry_backoff_stops_without_retrying() {
+    let mut h = Harness::new(vec![]);
+    h.retry_backoff_ms = 10_000;
+    let mut model = ScriptedResults::new(vec![api(503), Ok(DONE.into())]);
+    model.cancel_on_call = Some(h.cancel.clone());
+    let started = std::time::Instant::now();
+    let out = h.run(&model, 10).await;
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(out.is_err() || out.unwrap() == Outcome::Cancelled);
+    assert_eq!(model.calls(), 1);
+}
+
+fn audit_lines(dir: &std::path::Path, log: &AuditLog) -> Vec<serde_json::Value> {
+    let content = std::fs::read_to_string(log.path()).unwrap();
+    let v = content
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    std::fs::remove_dir_all(dir).unwrap();
+    v
+}
+
+#[tokio::test]
+async fn bad_model_output_is_audited_before_erroring() {
+    let dir = std::env::temp_dir().join(format!("glide-audit-err-{}", std::process::id()));
+    let mut log = AuditLog::create(&dir).unwrap();
+    let model = Scripted::new(&[CLICK, "nope", "still nope"]);
+    let mut h = Harness::new(vec![]);
+    let out = h.run_with(&model, 10, None, Some(&mut log)).await;
+    assert!(matches!(out, Err(EngineError::BadModelOutput(_))));
+    let lines = audit_lines(&dir, &log);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let last = &lines[1];
+    assert_eq!(last["step"], 2);
+    assert_eq!(last["action"], serde_json::Value::Null);
+    assert_eq!(last["decision"], "error");
+    assert!(
+        last["result"]
+            .as_str()
+            .unwrap()
+            .contains("model output unusable"),
+        "{last}"
+    );
+}
+
+#[tokio::test]
+async fn model_error_is_audited_before_erroring() {
+    let dir = std::env::temp_dir().join(format!("glide-audit-merr-{}", std::process::id()));
+    let mut log = AuditLog::create(&dir).unwrap();
+    let model = ScriptedResults::new(vec![api(503), api(503)]);
+    let mut h = Harness::new(vec![]);
+    let out = h.run_with(&model, 10, None, Some(&mut log)).await;
+    assert!(matches!(out, Err(EngineError::Model(_))));
+    let lines = audit_lines(&dir, &log);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["decision"], "error");
+    assert_eq!(lines[0]["action"], serde_json::Value::Null);
+    assert!(
+        lines[0]["result"].as_str().unwrap().contains("503"),
+        "{}",
+        lines[0]
+    );
 }
