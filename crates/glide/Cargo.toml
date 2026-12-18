@@ -1,0 +1,28 @@
+[package]
+name = "glide-agent"
+description = "Glide: an open-source desktop agent that drives your apps with any AI model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["agent", "automation", "desktop", "computer-use", "mcp"]
+categories = ["command-line-utilities", "gui"]
+
+[[bin]]
+name = "glide"
+path = "src/main.rs"
+
+[dependencies]
+glide-core.workspace = true
+glide-capture.workspace = true
+glide-input.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
