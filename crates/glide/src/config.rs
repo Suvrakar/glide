@@ -112,17 +112,28 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn glide_key() -> Option<String> {
-    std::env::var("GLIDE_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-}
+const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
-fn env_key(var: &str) -> Option<String> {
-    glide_key().or_else(|| std::env::var(var).ok().filter(|k| !k.is_empty()))
+fn real_env(var: &str) -> Option<String> {
+    std::env::var(var).ok()
 }
 
 pub fn resolve(cfg: &ModelConfig) -> Result<Resolved> {
+    resolve_with(cfg, &real_env)
+}
+
+/// `resolve` with environment lookups injected, so tests are deterministic.
+pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved> {
+    let get = |var: &str| env(var).filter(|k| !k.is_empty());
+    // GLIDE_API_KEY > config api_key > provider env var (only for the provider's own host).
+    let key = |provider_env: Option<(&str, &str)>, base_url: &str| {
+        get("GLIDE_API_KEY")
+            .or_else(|| cfg.api_key.clone().filter(|k| !k.is_empty()))
+            .or_else(|| match provider_env {
+                Some((var, home)) if base_url.trim_end_matches('/') == home => get(var),
+                _ => None,
+            })
+    };
     let need_model = |name: &str| {
         cfg.model.clone().ok_or_else(|| {
             anyhow!(
@@ -130,36 +141,39 @@ pub fn resolve(cfg: &ModelConfig) -> Result<Resolved> {
             )
         })
     };
-    let (model, base_url, api_key) = match cfg.provider {
+    let (model, base_url, provider_env) = match cfg.provider {
         Provider::Ollama => (
             cfg.model.clone().unwrap_or_else(|| "qwen2.5vl:7b".into()),
             cfg.base_url
                 .clone()
                 .unwrap_or_else(|| "http://localhost:11434/v1".into()),
-            cfg.api_key.clone(),
+            None,
         ),
         Provider::Openai => (
             need_model("openai")?,
             cfg.base_url
                 .clone()
-                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
-            cfg.api_key.clone().or_else(|| env_key("OPENAI_API_KEY")),
+                .unwrap_or_else(|| OPENAI_BASE_URL.into()),
+            Some(("OPENAI_API_KEY", OPENAI_BASE_URL)),
         ),
+        // With no key, build_provider falls back to the Anthropic SDK's own
+        // credentials (ANTHROPIC_API_KEY / `ant auth login`).
         Provider::Anthropic => (
             cfg.model
                 .clone()
                 .unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.into()),
             cfg.base_url.clone().unwrap_or_default(),
-            cfg.api_key.clone().or_else(glide_key),
+            None,
         ),
         Provider::Gemini => (
             need_model("gemini")?,
             cfg.base_url
                 .clone()
                 .unwrap_or_else(|| GEMINI_BASE_URL.into()),
-            cfg.api_key.clone().or_else(|| env_key("GEMINI_API_KEY")),
+            Some(("GEMINI_API_KEY", GEMINI_BASE_URL)),
         ),
     };
+    let api_key = key(provider_env, &base_url);
     Ok(Resolved {
         provider: cfg.provider,
         model,
@@ -173,7 +187,7 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
         Provider::Ollama | Provider::Openai => {
             if r.provider == Provider::Openai && r.api_key.is_none() {
                 bail!(
-                    "no API key: set OPENAI_API_KEY (or GLIDE_API_KEY), or api_key in config.toml"
+                    "no API key: set GLIDE_API_KEY or api_key in config.toml (OPENAI_API_KEY is only used for api.openai.com)"
                 );
             }
             Box::new(OpenAiCompat::new(&r.base_url, r.api_key.clone(), &r.model))
@@ -198,7 +212,7 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
             let key = r
                 .api_key
                 .clone()
-                .ok_or_else(|| anyhow!("no API key: set GEMINI_API_KEY (or GLIDE_API_KEY)"))?;
+                .ok_or_else(|| anyhow!("no API key: set GLIDE_API_KEY or api_key in config.toml (GEMINI_API_KEY is only used for the default Gemini endpoint)"))?;
             Box::new(Gemini::new(&r.base_url, key, &r.model))
         }
     })
@@ -207,6 +221,11 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shadows `super::resolve` so tests never depend on the ambient environment.
+    fn resolve(m: &ModelConfig) -> Result<Resolved> {
+        resolve_with(m, &|_| None)
+    }
 
     fn mc(provider: Provider) -> ModelConfig {
         ModelConfig {
@@ -268,6 +287,72 @@ mod tests {
         assert_eq!(
             (r.base_url.as_str(), r.api_key.as_deref()),
             ("https://api.deepseek.com/v1", Some("k"))
+        );
+    }
+
+    fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    fn openai(base_url: Option<&str>) -> ModelConfig {
+        let mut m = mc(Provider::Openai);
+        m.model = Some("m".into());
+        m.base_url = base_url.map(String::from);
+        m
+    }
+
+    #[test]
+    fn openai_env_key_not_sent_to_other_hosts() {
+        let e = env(&[("OPENAI_API_KEY", "sk-openai")]);
+        let r = resolve_with(&openai(Some("https://api.deepseek.com/v1")), &e).unwrap();
+        assert_eq!(r.api_key, None);
+        assert!(build_provider(&r).is_err());
+        let r = resolve_with(&openai(None), &e).unwrap();
+        assert_eq!(r.api_key.as_deref(), Some("sk-openai"));
+        let r = resolve_with(&openai(Some("https://api.openai.com/v1")), &e).unwrap();
+        assert_eq!(r.api_key.as_deref(), Some("sk-openai"));
+    }
+
+    #[test]
+    fn gemini_env_key_only_for_default_host() {
+        let e = env(&[("GEMINI_API_KEY", "g")]);
+        let mut m = mc(Provider::Gemini);
+        m.model = Some("gemini-x".into());
+        assert_eq!(resolve_with(&m, &e).unwrap().api_key.as_deref(), Some("g"));
+        m.base_url = Some("https://evil.example/v1beta".into());
+        assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
+    }
+
+    #[test]
+    fn glide_key_beats_config_key_and_provider_env() {
+        let e = env(&[("GLIDE_API_KEY", "glide"), ("OPENAI_API_KEY", "sk-openai")]);
+        let mut m = openai(None);
+        m.api_key = Some("cfg".into());
+        assert_eq!(
+            resolve_with(&m, &e).unwrap().api_key.as_deref(),
+            Some("glide")
+        );
+        let other = openai(Some("https://api.deepseek.com/v1"));
+        assert_eq!(
+            resolve_with(&other, &e).unwrap().api_key.as_deref(),
+            Some("glide")
+        );
+        let mut a = mc(Provider::Anthropic);
+        a.api_key = Some("cfg".into());
+        assert_eq!(
+            resolve_with(&a, &e).unwrap().api_key.as_deref(),
+            Some("glide")
+        );
+        // Empty GLIDE_API_KEY is ignored.
+        let empty = env(&[("GLIDE_API_KEY", "")]);
+        assert_eq!(
+            resolve_with(&m, &empty).unwrap().api_key.as_deref(),
+            Some("cfg")
         );
     }
 
