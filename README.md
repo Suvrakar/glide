@@ -9,7 +9,7 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 
 [![CI](https://github.com/Suvrakar/glide/actions/workflows/ci.yml/badge.svg)](https://github.com/Suvrakar/glide/actions/workflows/ci.yml)
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
-![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)
+![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Suvrakar/glide?style=social)](https://github.com/Suvrakar/glide/stargazers)
 
@@ -54,7 +54,7 @@ every click is another model call. Glide aims to fix that:
 
 ## Install (from source)
 
-Requires **Rust 1.89+**.
+Requires **Rust 1.94.1+**.
 
 **Linux build dependencies (Debian/Ubuntu):**
 

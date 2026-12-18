@@ -1,6 +1,10 @@
 //! Vision-model providers behind one trait.
+pub mod anthropic;
+pub mod gemini;
 pub mod openai;
 
+pub use self::anthropic::{Claude, DEFAULT_CLAUDE_MODEL};
+pub use gemini::{Gemini, GEMINI_BASE_URL};
 pub use openai::OpenAiCompat;
 
 use async_trait::async_trait;

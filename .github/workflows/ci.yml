@@ -31,11 +31,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.89"
+          toolchain: "1.94.1"
       - uses: Swatinem/rust-cache@v2
       - name: Linux deps
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev \
             libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
-      - run: cargo +1.89 check --workspace --locked
+      - run: cargo +1.94.1 check --workspace --locked
