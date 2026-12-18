@@ -31,7 +31,7 @@ fn dry_run_key_parses_combo() {
         .args(["--dry-run", "key", "ctrl+s"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(r#""combo":["ctrl",{"char":"s"}]"#));
+        .stdout(predicate::str::contains(r#""combo":["ctrl","s"]"#));
 }
 
 #[test]

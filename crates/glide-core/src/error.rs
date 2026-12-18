@@ -6,4 +6,6 @@ pub enum CoreError {
     EmptyCombo,
     #[error("unknown key: {0:?}")]
     UnknownKey(String),
+    #[error("invalid action: {0}")]
+    InvalidAction(String),
 }
