@@ -64,6 +64,10 @@ fn one() -> u8 {
 
 /// Longest wait a single `Wait` action may request.
 pub const MAX_WAIT_MS: u64 = 10_000;
+/// Longest text (in chars) a single `Type` action may contain.
+pub const MAX_TYPE_CHARS: usize = 2000;
+/// Largest scroll amount per axis for a single `Scroll` action.
+pub const MAX_SCROLL: i32 = 50;
 
 impl Action {
     /// Rejects actions that parse but must not run (e.g. from a model).
@@ -76,6 +80,22 @@ impl Action {
             Action::Wait { ms } if *ms > MAX_WAIT_MS => bad("wait must be at most 10000 ms"),
             Action::Key { combo } if combo.is_empty() => bad("key combo is empty"),
             Action::Type { text } if text.is_empty() => bad("type text is empty"),
+            Action::Type { text } if text.chars().count() > MAX_TYPE_CHARS => {
+                bad("type text must be at most 2000 characters")
+            }
+            Action::Scroll { dx, dy, .. }
+                if dx.unsigned_abs() > MAX_SCROLL.unsigned_abs()
+                    || dy.unsigned_abs() > MAX_SCROLL.unsigned_abs() =>
+            {
+                bad("scroll dx/dy must be between -50 and 50")
+            }
+            Action::Key { combo }
+                if combo
+                    .iter()
+                    .any(|k| matches!(k, Key::F(n) if !(1..=12).contains(n))) =>
+            {
+                bad("function keys must be f1-f12")
+            }
             _ => Ok(()),
         }
     }
@@ -184,6 +204,33 @@ mod tests {
             let back: Action = serde_json::from_str(&s).unwrap();
             assert_eq!(a, back, "round trip failed for {s}");
         }
+    }
+
+    #[test]
+    fn validate_enforces_size_limits() {
+        let ty = |n: usize| Action::Type {
+            text: "é".repeat(n),
+        };
+        assert!(ty(MAX_TYPE_CHARS).validate().is_ok());
+        assert!(ty(MAX_TYPE_CHARS + 1).validate().is_err());
+        let scroll = |dx, dy| Action::Scroll {
+            target: None,
+            dx,
+            dy,
+        };
+        for (dx, dy) in [(50, 0), (-50, 0), (0, 50), (0, -50)] {
+            assert!(scroll(dx, dy).validate().is_ok(), "{dx},{dy}");
+        }
+        for (dx, dy) in [(51, 0), (-51, 0), (0, 51), (0, -51), (0, i32::MIN)] {
+            assert!(scroll(dx, dy).validate().is_err(), "{dx},{dy}");
+        }
+        let f = |n| Action::Key {
+            combo: vec![Key::Ctrl, Key::F(n)],
+        };
+        assert!(f(1).validate().is_ok());
+        assert!(f(12).validate().is_ok());
+        assert!(f(0).validate().is_err());
+        assert!(f(13).validate().is_err());
     }
 
     #[test]
