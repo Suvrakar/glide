@@ -22,7 +22,7 @@ sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpi
 ```
 
 ```bash
-cargo install --locked --git https://github.com/OWNER/glide glide-agent
+cargo install --locked --git https://github.com/suvrakar/glide glide-agent
 ```
 
 Linux: v0.1 requires an X11 session. Native Wayland (GNOME/KDE default) capture and input are planned before v0.2.
