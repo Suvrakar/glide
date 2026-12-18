@@ -11,6 +11,14 @@ authors.workspace = true
 [dependencies]
 glide-core.workspace = true
 glide-capture.workspace = true
+glide-input.workspace = true
+glide-models.workspace = true
+glide-safety.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true

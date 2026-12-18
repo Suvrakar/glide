@@ -1,0 +1,195 @@
+use async_trait::async_trait;
+use glide_capture::FakeCapturer;
+use glide_core::{Action, MouseButton, Point, Target};
+use glide_engine::{Agent, AgentOptions, EngineError, Outcome, StepRecord};
+use glide_input::RecordingDriver;
+use glide_models::{ModelError, ModelProvider, ModelRequest, Part};
+use glide_safety::{Policy, ScriptedConfirmer};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Returns canned replies in order and records every request.
+struct Scripted {
+    replies: Mutex<Vec<String>>,
+    requests: Mutex<Vec<ModelRequest>>,
+}
+
+impl Scripted {
+    fn new(replies: &[&str]) -> Self {
+        Scripted {
+            replies: Mutex::new(replies.iter().rev().map(|s| s.to_string()).collect()),
+            requests: Mutex::new(vec![]),
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for Scripted {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+    async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
+        self.requests.lock().unwrap().push(req.clone());
+        self.replies
+            .lock()
+            .unwrap()
+            .pop()
+            .ok_or(ModelError::BadResponse("script exhausted".into()))
+    }
+}
+
+const CLICK: &str =
+    r#"{"thought":"click it","action":{"type":"click","target":{"kind":"point","x":640,"y":360}}}"#;
+const DONE: &str = r#"{"thought":"finished","action":{"type":"done","summary":"all good"}}"#;
+
+struct Harness {
+    capturer: FakeCapturer,
+    input: RecordingDriver,
+    policy: Policy,
+    confirmer: ScriptedConfirmer,
+    cancel: Arc<AtomicBool>,
+    steps: Vec<StepRecord>,
+}
+
+impl Harness {
+    fn new(confirm_answers: Vec<bool>) -> Self {
+        Harness {
+            capturer: FakeCapturer::solid(2560, 1440),
+            input: RecordingDriver::new(),
+            policy: Policy::default(),
+            confirmer: ScriptedConfirmer::new(confirm_answers),
+            cancel: Arc::new(AtomicBool::new(false)),
+            steps: vec![],
+        }
+    }
+
+    async fn run(&mut self, model: &Scripted, max_steps: u32) -> Result<Outcome, EngineError> {
+        let steps = &mut self.steps;
+        let mut on_step = |r: &StepRecord| steps.push(r.clone());
+        let mut agent = Agent {
+            capturer: &self.capturer,
+            input: &mut self.input,
+            model,
+            policy: &self.policy,
+            confirmer: &mut self.confirmer,
+            audit: None,
+            cancel: self.cancel.clone(),
+            options: AgentOptions {
+                max_steps,
+                ..AgentOptions::default()
+            },
+            on_step: &mut on_step,
+        };
+        agent.run("open the menu").await
+    }
+}
+
+#[tokio::test]
+async fn clicks_with_mapped_coordinates_then_finishes() {
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    // 2560x1440 screen downscaled to 1280x720: (640,360) in the shot is (1280,720) on screen.
+    assert_eq!(
+        h.input.performed,
+        vec![Action::Click {
+            target: Target::Point(Point { x: 1280, y: 720 }),
+            button: MouseButton::Left,
+            count: 1
+        }]
+    );
+    assert_eq!(h.steps.len(), 2);
+    assert_eq!(h.steps[0].decision, "allowed");
+    assert_eq!(h.steps[0].result, "ok");
+}
+
+#[tokio::test]
+async fn request_has_prompt_task_history_and_screenshot() {
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    let reqs = model.requests.lock().unwrap();
+    assert!(reqs[0].system.contains("1280x720"));
+    let parts = &reqs[1].messages[0].parts;
+    let text = match &parts[0] {
+        Part::Text(t) => t.clone(),
+        other => panic!("expected text first, got {other:?}"),
+    };
+    assert!(text.contains("open the menu"));
+    assert!(
+        text.contains("click it"),
+        "history should include the previous thought: {text}"
+    );
+    assert!(matches!(parts[1], Part::Png(ref b) if b.starts_with(b"\x89PNG")));
+}
+
+#[tokio::test]
+async fn reasks_once_on_bad_json_then_errors() {
+    let model = Scripted::new(&["no json here", DONE]);
+    let mut h = Harness::new(vec![]);
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    {
+        let reqs = model.requests.lock().unwrap();
+        assert!(
+            matches!(reqs[1].messages[0].parts.last(), Some(Part::Text(t)) if t.contains("previous reply was invalid"))
+        );
+    }
+
+    let model = Scripted::new(&["nope", "still nope"]);
+    let mut h = Harness::new(vec![]);
+    assert!(matches!(
+        h.run(&model, 10).await,
+        Err(EngineError::BadModelOutput(_))
+    ));
+}
+
+#[tokio::test]
+async fn risky_action_declined_is_not_executed() {
+    let send = r#"{"thought":"click Send to email it","action":{"type":"click","target":{"kind":"point","x":1,"y":1}}}"#;
+    let model = Scripted::new(&[send, DONE]);
+    let mut h = Harness::new(vec![false]);
+    h.run(&model, 10).await.unwrap();
+    assert!(h.input.performed.is_empty());
+    assert_eq!(h.confirmer.asked.len(), 1);
+    assert_eq!(h.steps[0].decision, "declined by user");
+}
+
+#[tokio::test]
+async fn risky_action_confirmed_is_executed() {
+    let send = r#"{"thought":"click Send to email it","action":{"type":"click","target":{"kind":"point","x":1,"y":1}}}"#;
+    let model = Scripted::new(&[send, DONE]);
+    let mut h = Harness::new(vec![true]);
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(h.input.performed.len(), 1);
+    assert_eq!(h.steps[0].decision, "confirmed");
+}
+
+#[tokio::test]
+async fn wait_is_handled_by_engine_not_driver() {
+    let wait = r#"{"thought":"let it load","action":{"type":"wait","ms":60}}"#;
+    let model = Scripted::new(&[wait, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    assert!(h.input.performed.is_empty());
+    assert_eq!(h.steps[0].result, "ok");
+}
+
+#[tokio::test]
+async fn stops_at_max_steps_and_on_cancel() {
+    let model = Scripted::new(&[CLICK, CLICK, CLICK]);
+    let mut h = Harness::new(vec![]);
+    assert_eq!(h.run(&model, 2).await.unwrap(), Outcome::MaxSteps);
+    assert_eq!(h.input.performed.len(), 2);
+
+    let model = Scripted::new(&[CLICK]);
+    let mut h = Harness::new(vec![]);
+    h.cancel.store(true, Ordering::SeqCst);
+    assert_eq!(h.run(&model, 10).await.unwrap(), Outcome::Cancelled);
+    assert!(model.requests.lock().unwrap().is_empty());
+}
