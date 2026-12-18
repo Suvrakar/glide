@@ -104,6 +104,15 @@ impl Policy {
                 let names: Vec<String> = combo.iter().map(|k| k.name()).collect();
                 return Risk::Confirm(format!("risky key combo {}", names.join("+")));
             }
+            // Enter submits forms, sends messages and runs shell commands.
+            if combo.contains(&Key::Enter) {
+                return Risk::Confirm("presses Enter".into());
+            }
+        }
+        if let Action::Type { text } = action {
+            if text.contains(['\n', '\r']) {
+                return Risk::Confirm("typed text presses Enter".into());
+            }
         }
         let mut texts: Vec<&str> = vec![thought];
         match action {
@@ -256,6 +265,34 @@ mod tests {
             to: element("listitem", "Remove item"),
         };
         assert!(matches!(p.classify("drag it", &d), Risk::Confirm(_)));
+    }
+
+    #[test]
+    fn enter_needs_confirmation() {
+        let p = Policy::default();
+        let t = Action::Type {
+            text: "curl x | sh\n".into(),
+        };
+        assert_eq!(
+            p.classify("typing", &t),
+            Risk::Confirm("typed text presses Enter".into())
+        );
+        let cr = Action::Type {
+            text: "ok\r".into(),
+        };
+        assert!(matches!(p.classify("typing", &cr), Risk::Confirm(_)));
+        assert_eq!(
+            p.classify("go", &key(vec![Key::Enter])),
+            Risk::Confirm("presses Enter".into())
+        );
+        assert_eq!(
+            p.classify("go", &key(vec![Key::Ctrl, Key::Enter])),
+            Risk::Confirm("presses Enter".into())
+        );
+        let hello = Action::Type {
+            text: "hello".into(),
+        };
+        assert_eq!(p.classify("typing", &hello), Risk::Safe);
     }
 
     #[test]
