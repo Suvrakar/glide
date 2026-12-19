@@ -1151,6 +1151,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glide-portal"
+version = "0.1.0"
+dependencies = [
+ "ashpd",
+ "glide-input",
+ "pipewire",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "glide-safety"
 version = "0.1.0"
 dependencies = [

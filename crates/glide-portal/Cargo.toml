@@ -1,0 +1,20 @@
+[package]
+name = "glide-portal"
+description = "Shared xdg-desktop-portal session (ScreenCast frames + RemoteDesktop input) for the Glide desktop agent on Wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glide-input.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+pipewire.workspace = true
+# Must match xcap's runtime feature: ashpd rejects `tokio` + `async-io` together,
+# and xcap (via glide-capture) already enables `async-io`.
+ashpd = { workspace = true, features = ["async-io", "remote_desktop", "screencast"] }
