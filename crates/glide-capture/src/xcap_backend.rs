@@ -1,11 +1,11 @@
 use crate::{CaptureError, Capturer, Frame, Screen};
 
 /// Captures the primary monitor using the `xcap` crate
-/// (X11 on Linux; native Wayland is not yet supported, DXGI/GDI on Windows, CoreGraphics on macOS).
+/// (X11 and Wayland on Linux, DXGI/GDI on Windows, CoreGraphics on macOS).
 pub struct XcapCapturer;
 
 const WAYLAND_HINT: &str =
-    " (Wayland session detected: v0.1 screen capture needs an X11 session; Wayland support is planned)";
+    " (Wayland: allow the screenshot permission if your desktop asks; GNOME/KDE portal or wlroots required)";
 
 fn backend_error(msg: String, wayland: bool) -> CaptureError {
     if wayland {
@@ -50,7 +50,7 @@ mod tests {
     fn backend_error_adds_wayland_hint() {
         let e = backend_error("boom".into(), true).to_string();
         assert!(e.contains("boom"));
-        assert!(e.contains("Wayland session detected"));
+        assert!(e.contains("Wayland: allow the screenshot permission"));
     }
 
     #[test]

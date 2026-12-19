@@ -18,7 +18,7 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 </div>
 
 > [!IMPORTANT]
-> **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux X11. Native Wayland is next, before the v0.2.0 release. Items marked 🚧 are planned.
+> **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux X11. Native Wayland support (via the desktop portal) is implemented but not yet verified on real hardware. GNOME is the first target, ahead of the v0.2.0 release. Items marked 🚧 are planned.
 
 <p align="center"><img src="assets/terminal.svg" alt="Glide CLI output" width="85%"></p>
 
@@ -65,7 +65,7 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 ```
 
 > [!NOTE]
-> **Linux:** Glide currently needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
+> **Linux:** X11, plus Wayland via the xdg-desktop-portal (implemented, verification in progress; GNOME first). On Wayland, Glide uses your desktop's screen-cast and remote-control portal; approve the dialog the first time, and it is remembered. Set `GLIDE_BACKEND=x11` to force the X11 path, or `GLIDE_BACKEND=portal` to force the portal.
 
 Prebuilt binaries and one-line installers are coming in v1.0.
 
@@ -136,7 +136,7 @@ max_steps = 30
 | Version | Feature | Status |
 |---|---|---|
 | v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
-| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 in progress (agent loop done; Wayland next) |
+| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 agent loop and Wayland done (manual verification pending) |
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | 🚧 |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |

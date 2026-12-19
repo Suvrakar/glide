@@ -6,6 +6,7 @@
 - Safety: local confirmation for risky steps, Ctrl+C stop, JSONL audit log, step limit.
 - Screenshot coordinates are mapped to real screen coordinates, multi-monitor origin aware (HiDPI-aware on macOS; Windows uses a per-monitor DPI manifest).
 - **Breaking:** action JSON keys are strings (`"combo": ["ctrl","s"]` or `"ctrl+s"`); click `button`/`count` are optional.
+- Native Wayland via xdg-desktop-portal (ScreenCast + RemoteDesktop): one consent, remembered. Auto-selected on Wayland; override with `GLIDE_BACKEND=x11|portal`.
 - MSRV is now Rust 1.94.1.
 
 ## 0.1.0 — 2026-12-18
