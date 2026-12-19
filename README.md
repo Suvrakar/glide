@@ -18,7 +18,7 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 </div>
 
 > [!IMPORTANT]
-> **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux (X11 and Wayland). Native Wayland support is implemented (manual verification pending) ahead of the v0.2.0 release. Items marked 🚧 are planned.
+> **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux X11. Native Wayland support (via the desktop portal) is implemented but not yet verified on real hardware. GNOME is the first target, ahead of the v0.2.0 release. Items marked 🚧 are planned.
 
 <p align="center"><img src="assets/terminal.svg" alt="Glide CLI output" width="85%"></p>
 
@@ -65,7 +65,7 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 ```
 
 > [!NOTE]
-> **Linux:** X11 and Wayland (GNOME, KDE, wlroots). On Wayland, Glide uses your desktop's screen-cast and remote-control portal; approve the dialog the first time, and it is remembered. Set `GLIDE_BACKEND=x11` to force the X11 path.
+> **Linux:** X11, plus Wayland via the xdg-desktop-portal (implemented, verification in progress; GNOME first). On Wayland, Glide uses your desktop's screen-cast and remote-control portal; approve the dialog the first time, and it is remembered. Set `GLIDE_BACKEND=x11` to force the X11 path, or `GLIDE_BACKEND=portal` to force the portal.
 
 Prebuilt binaries and one-line installers are coming in v1.0.
 
