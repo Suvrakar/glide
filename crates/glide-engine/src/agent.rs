@@ -198,7 +198,10 @@ impl Agent<'_> {
                 Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
             };
             let shot = screen.frame.downscale_to_max(self.options.max_side);
-            let map = ShotMap::new(&screen, shot.width, shot.height);
+            let map = match self.input.input_space() {
+                Some((w, h)) => ShotMap::for_input_space(shot.width, shot.height, w, h),
+                None => ShotMap::new(&screen, shot.width, shot.height),
+            };
             let png = match shot.to_png() {
                 Ok(p) => p,
                 Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),

@@ -19,4 +19,9 @@ pub enum InputError {
 /// Executes `Action`s against some desktop (real or fake).
 pub trait InputDriver {
     fn perform(&mut self, action: &Action) -> Result<(), InputError>;
+    /// Coordinate space for absolute pointer moves, if it differs from screen pixels
+    /// (e.g. a Wayland portal stream). Origin = captured monitor's top-left.
+    fn input_space(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
