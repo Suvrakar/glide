@@ -1,3 +1,4 @@
+// This file is derived from xcap (Apache-2.0) and is licensed under Apache-2.0 only.
 //! PipeWire frame thread for the portal's ScreenCast stream.
 //!
 //! The stream connect, format negotiation pod and buffer processing are adapted
@@ -21,6 +22,7 @@ use pipewire::{
     main_loop::MainLoopRc,
     properties,
     spa::{
+        buffer::ChunkFlags,
         param::{
             format::{FormatProperties, MediaSubtype, MediaType},
             format_utils,
@@ -30,7 +32,7 @@ use pipewire::{
         pod::{self, serialize::PodSerializer, Pod},
         utils::{Direction, Fraction, Rectangle, SpaTypes},
     },
-    stream::{StreamFlags, StreamRc},
+    stream::{StreamFlags, StreamRc, StreamState},
 };
 
 use crate::convert::{to_rgba, PixelFormat};
@@ -48,7 +50,10 @@ pub(crate) struct Frame {
 struct StoreState {
     frame: Option<Frame>,
     next_seq: u64,
+    /// Transient error (for example one bad buffer); cleared by the next frame.
     error: Option<String>,
+    /// The stream ended or failed; sticky, reported even when a frame exists.
+    stopped: Option<String>,
 }
 
 /// Newest frame plus a condvar to wait for newer ones.
@@ -72,6 +77,14 @@ impl FrameStore {
         self.cv.notify_all();
     }
 
+    /// Records that the stream is gone. Unlike [`Self::set_error`] this is
+    /// reported even when an older frame exists and is never cleared.
+    fn set_stopped(&self, err: String) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.stopped = Some(format!("screen sharing stopped: {err}"));
+        self.cv.notify_all();
+    }
+
     fn set_error(&self, err: String) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.error = Some(err);
@@ -79,16 +92,17 @@ impl FrameStore {
     }
 
     /// Waits up to `timeout` for a frame with `seq > after`. Returns the newest
-    /// frame either way (possibly an older one), or the thread's error, or
-    /// `Ok(None)` if no frame has ever arrived.
+    /// frame either way (possibly an older one). Returns `Err` at once if the
+    /// stream stopped, or after the timeout if no frame arrived but a
+    /// transient error was recorded; `Ok(None)` if nothing happened at all.
     pub fn wait_newer(&self, after: u64, timeout: Duration) -> Result<Option<Frame>, String> {
         let deadline = Instant::now() + timeout;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if st.frame.as_ref().is_some_and(|f| f.seq > after) {
+            if st.stopped.is_some() {
                 break;
             }
-            if st.error.is_some() && st.frame.is_none() {
+            if st.frame.as_ref().is_some_and(|f| f.seq > after) {
                 break;
             }
             let now = Instant::now();
@@ -101,12 +115,20 @@ impl FrameStore {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+        if let Some(e) = &st.stopped {
+            return Err(e.clone());
+        }
         match (&st.frame, &st.error) {
             (Some(f), _) => Ok(Some(f.clone())),
             (None, Some(e)) => Err(e.clone()),
             (None, None) => Ok(None),
         }
     }
+}
+
+/// Whether a buffer chunk carries pixels worth converting.
+fn chunk_is_usable(size: u32, flags_corrupted: bool) -> bool {
+    size > 0 && !flags_corrupted
 }
 
 fn pixel_format(f: VideoFormat) -> Option<PixelFormat> {
@@ -147,7 +169,7 @@ pub(crate) fn spawn(
         .name("glide-portal-pipewire".into())
         .spawn(move || {
             if let Err(e) = run(node_id, remote, quit_rx, store.clone()) {
-                store.set_error(e);
+                store.set_stopped(e);
             }
         })?;
     Ok(PipeWireThread {
@@ -192,6 +214,7 @@ fn run(
     .map_err(err("stream"))?;
 
     let process_store = store.clone();
+    let state_store = store.clone();
     let _listener = stream
         .add_local_listener_with_user_data(UserData {
             format: Default::default(),
@@ -211,6 +234,17 @@ fn run(
             }
             let _ = user_data.format.parse(param);
         })
+        .state_changed(move |_, _, old, new| {
+            // Errors before streaming started are reported by `connect`/open.
+            let started = matches!(old, StreamState::Streaming | StreamState::Paused);
+            match new {
+                StreamState::Error(msg) if started => state_store.set_stopped(msg),
+                StreamState::Unconnected if started => {
+                    state_store.set_stopped("stream disconnected".into())
+                }
+                _ => {}
+            }
+        })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
@@ -229,6 +263,10 @@ fn run(
             let size = user_data.format.size();
             let (offset, chunk_size, stride) = {
                 let c = datas[0].chunk();
+                let corrupted = c.flags().contains(ChunkFlags::CORRUPTED);
+                if !chunk_is_usable(c.size(), corrupted) {
+                    return;
+                }
                 (c.offset() as usize, c.size() as usize, c.stride())
             };
             let bpp = if fmt == PixelFormat::Rgb { 3 } else { 4 };
@@ -240,11 +278,7 @@ fn run(
             let Some(data) = datas[0].data() else {
                 return;
             };
-            let end = if chunk_size == 0 {
-                data.len()
-            } else {
-                offset.saturating_add(chunk_size).min(data.len())
-            };
+            let end = offset.saturating_add(chunk_size).min(data.len());
             let Some(bytes) = data.get(offset..end) else {
                 return;
             };
@@ -367,8 +401,45 @@ mod tests {
         let store = FrameStore::default();
         store.set_error("boom".into());
         assert_eq!(
-            store.wait_newer(0, Duration::from_secs(5)).err().as_deref(),
+            store
+                .wait_newer(0, Duration::from_millis(5))
+                .err()
+                .as_deref(),
             Some("boom")
         );
+    }
+
+    #[test]
+    fn transient_error_does_not_end_wait_and_good_frame_wins() {
+        let store = Arc::new(FrameStore::default());
+        store.set_error("bad first buffer".into());
+        let s2 = store.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            s2.push(1, 1, vec![1, 2, 3, 4]);
+        });
+        let f = store
+            .wait_newer(0, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.seq, 1);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_error_wins_over_older_frame() {
+        let store = FrameStore::default();
+        store.push(1, 1, vec![1, 2, 3, 4]);
+        store.set_stopped("node removed".into());
+        let err = store.wait_newer(0, Duration::from_secs(5)).err().unwrap();
+        assert_eq!(err, "screen sharing stopped: node removed");
+        assert!(store.wait_newer(1, Duration::from_millis(5)).is_err());
+    }
+
+    #[test]
+    fn chunk_usability() {
+        assert!(chunk_is_usable(10, false));
+        assert!(!chunk_is_usable(0, false));
+        assert!(!chunk_is_usable(10, true));
     }
 }

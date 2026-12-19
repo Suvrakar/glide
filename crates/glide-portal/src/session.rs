@@ -111,7 +111,9 @@ impl PortalSession {
         };
 
         if let (Some(path), Some(tok)) = (&restore_token_file, &started.restore_token) {
-            write_token(path, tok)?;
+            if let Err(e) = write_token(path, tok) {
+                eprintln!("glide: warning: could not save portal restore token: {e}");
+            }
         }
 
         session.pipewire = Some(frames::spawn(
@@ -120,6 +122,8 @@ impl PortalSession {
             session.store.clone(),
         )?);
 
+        // A transient error (e.g. one bad buffer) does not end the wait; the
+        // store only reports it if no good frame arrives before the deadline.
         let first = session
             .store
             .wait_newer(0, FIRST_FRAME_TIMEOUT)
@@ -193,16 +197,26 @@ fn write_token(path: &Path, token: &str) -> Result<(), PortalError> {
             fs::create_dir_all(dir)?;
         }
     }
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    // `mode` only applies on creation; tighten an existing file too.
-    f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    f.write_all(token.as_bytes())?;
-    Ok(())
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        // `mode` only applies on creation; tighten a stale temp file too.
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(res?)
 }
 
 fn worker_main(

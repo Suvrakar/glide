@@ -1,0 +1,6 @@
+Glide
+This product includes software developed by third parties.
+
+crates/glide-portal/src/frames.rs contains code adapted from xcap
+(https://github.com/nashaofu/xcap), licensed under the Apache License 2.0.
+Copyright (c) nashaofu.
