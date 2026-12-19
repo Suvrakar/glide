@@ -1,8 +1,10 @@
 //! Mouse/keyboard input for Glide.
 mod enigo_backend;
+mod portal_map;
 mod recording;
 
 pub use enigo_backend::EnigoDriver;
+pub use portal_map::{keysym_for_char, keysym_for_key, to_portal_cmds, PortalCmd};
 pub use recording::RecordingDriver;
 
 use glide_core::Action;
