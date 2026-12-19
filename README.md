@@ -65,7 +65,7 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 ```
 
 > [!NOTE]
-> **Linux:** Glide currently needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
+> **Linux:** X11 and Wayland (GNOME, KDE, wlroots). On Wayland your desktop may ask once for screenshot and remote-control permission.
 
 Prebuilt binaries and one-line installers are coming in v1.0.
 
