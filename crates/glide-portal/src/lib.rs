@@ -13,3 +13,8 @@ mod session;
 
 #[cfg(target_os = "linux")]
 pub use session::{PortalError, PortalSession};
+
+#[cfg(target_os = "linux")]
+mod wrappers;
+#[cfg(target_os = "linux")]
+pub use wrappers::{open_portal, PortalCapturer, PortalDriver};

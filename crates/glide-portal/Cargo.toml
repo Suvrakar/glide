@@ -12,6 +12,8 @@ authors.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 glide-input.workspace = true
+glide-capture.workspace = true
+glide-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 pipewire.workspace = true
