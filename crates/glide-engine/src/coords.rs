@@ -1,0 +1,179 @@
+use glide_capture::Screen;
+use glide_core::{Action, Point, Target};
+
+/// Maps pixel coordinates in a (downscaled) screenshot back to input coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotMap {
+    pub shot_w: u32,
+    pub shot_h: u32,
+    pub phys_w: u32,
+    pub phys_h: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    /// Physical pixels per input unit: the display scale on macOS (input is in points), 1.0 elsewhere.
+    pub input_scale: f32,
+}
+
+impl ShotMap {
+    pub fn new(screen: &Screen, shot_w: u32, shot_h: u32) -> ShotMap {
+        let input_scale = if cfg!(target_os = "macos") {
+            screen.scale_factor.max(0.1)
+        } else {
+            1.0
+        };
+        ShotMap {
+            shot_w: shot_w.max(1),
+            shot_h: shot_h.max(1),
+            phys_w: screen.frame.width,
+            phys_h: screen.frame.height,
+            origin_x: screen.origin_x,
+            origin_y: screen.origin_y,
+            input_scale,
+        }
+    }
+
+    pub fn to_screen(&self, p: Point) -> Point {
+        let sx = p.x.clamp(0, self.shot_w as i32 - 1) as f64;
+        let sy = p.y.clamp(0, self.shot_h as i32 - 1) as f64;
+        let phys_x = sx * self.phys_w as f64 / self.shot_w as f64;
+        let phys_y = sy * self.phys_h as f64 / self.shot_h as f64;
+        let scale = self.input_scale as f64;
+        Point {
+            x: self.origin_x + (phys_x / scale).round() as i32,
+            y: self.origin_y + (phys_y / scale).round() as i32,
+        }
+    }
+}
+
+pub fn map_action(action: &Action, map: &ShotMap) -> Action {
+    let t = |target: &Target| match target {
+        Target::Point(p) => Target::Point(map.to_screen(*p)),
+        other => other.clone(),
+    };
+    match action {
+        Action::Click {
+            target,
+            button,
+            count,
+        } => Action::Click {
+            target: t(target),
+            button: *button,
+            count: *count,
+        },
+        Action::Scroll { target, dx, dy } => Action::Scroll {
+            target: target.as_ref().map(t),
+            dx: *dx,
+            dy: *dy,
+        },
+        Action::Drag { from, to } => Action::Drag {
+            from: t(from),
+            to: t(to),
+        },
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glide_core::{ElementRef, MouseButton};
+
+    fn map(shot: (u32, u32), phys: (u32, u32), origin: (i32, i32), scale: f32) -> ShotMap {
+        ShotMap {
+            shot_w: shot.0,
+            shot_h: shot.1,
+            phys_w: phys.0,
+            phys_h: phys.1,
+            origin_x: origin.0,
+            origin_y: origin.1,
+            input_scale: scale,
+        }
+    }
+
+    #[test]
+    fn identity_when_not_downscaled() {
+        let m = map((1280, 720), (1280, 720), (0, 0), 1.0);
+        assert_eq!(
+            m.to_screen(Point { x: 100, y: 50 }),
+            Point { x: 100, y: 50 }
+        );
+    }
+
+    #[test]
+    fn scales_up_from_downscaled_shot() {
+        let m = map((1280, 720), (2560, 1440), (0, 0), 1.0);
+        assert_eq!(
+            m.to_screen(Point { x: 640, y: 360 }),
+            Point { x: 1280, y: 720 }
+        );
+    }
+
+    #[test]
+    fn applies_origin_and_input_scale() {
+        // Retina-like: physical 2560 wide, input in points (scale 2), monitor at x=-1440.
+        let m = map((1280, 800), (2560, 1600), (-1440, 0), 2.0);
+        assert_eq!(
+            m.to_screen(Point { x: 1280 / 2, y: 0 }),
+            Point {
+                x: -1440 + 640,
+                y: 0
+            }
+        );
+    }
+
+    #[test]
+    fn clamps_out_of_bounds_points_into_the_shot() {
+        let m = map((100, 100), (100, 100), (0, 0), 1.0);
+        assert_eq!(m.to_screen(Point { x: -5, y: 500 }), Point { x: 0, y: 99 });
+    }
+
+    #[test]
+    fn map_action_maps_points_only() {
+        let m = map((100, 100), (200, 200), (0, 0), 1.0);
+        let click = Action::Click {
+            target: Target::Point(Point { x: 10, y: 20 }),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        assert_eq!(
+            map_action(&click, &m),
+            Action::Click {
+                target: Target::Point(Point { x: 20, y: 40 }),
+                button: MouseButton::Left,
+                count: 1
+            }
+        );
+        let el = Target::Element(ElementRef {
+            role: "button".into(),
+            name: "OK".into(),
+            path: vec![],
+        });
+        let drag = Action::Drag {
+            from: Target::Point(Point { x: 1, y: 1 }),
+            to: el.clone(),
+        };
+        assert_eq!(
+            map_action(&drag, &m),
+            Action::Drag {
+                from: Target::Point(Point { x: 2, y: 2 }),
+                to: el
+            }
+        );
+        let scroll = Action::Scroll {
+            target: None,
+            dx: 0,
+            dy: 3,
+        };
+        assert_eq!(map_action(&scroll, &m), scroll);
+    }
+
+    #[test]
+    fn new_reads_screen() {
+        let screen = glide_capture::FakeCapturer::solid(2560, 1440).screen;
+        let m = ShotMap::new(&screen, 1280, 720);
+        assert_eq!(
+            (m.phys_w, m.phys_h, m.shot_w, m.shot_h),
+            (2560, 1440, 1280, 720)
+        );
+    }
+}

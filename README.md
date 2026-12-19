@@ -9,7 +9,7 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 
 [![CI](https://github.com/Suvrakar/glide/actions/workflows/ci.yml/badge.svg)](https://github.com/Suvrakar/glide/actions/workflows/ci.yml)
 [![License: MIT/Apache-2.0](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue)](#license)
-![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange)
+![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange)
 ![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Suvrakar/glide?style=social)](https://github.com/Suvrakar/glide/stargazers)
 
@@ -18,22 +18,20 @@ It runs on Linux, Windows and macOS, works with cloud or **fully local** models,
 </div>
 
 > [!IMPORTANT]
-> **Status: v0.1, early development.** Today Glide ships the foundation: cross-platform screen capture and mouse and
-> keyboard control, plus a CLI. **The AI agent loop (`glide do "..."`) lands in v0.2.** Everything marked 🚧 below is
-> planned, not built yet. See the [roadmap](#roadmap).
+> **Status: v0.2 in development.** `glide do "..."` (the AI agent loop) works on Windows, macOS and Linux X11. Native Wayland is next, before the v0.2.0 release. Items marked 🚧 are planned.
 
-<p align="center"><img src="assets/terminal.svg" alt="Glide CLI, real v0.1 output" width="85%"></p>
+<p align="center"><img src="assets/terminal.svg" alt="Glide CLI output" width="85%"></p>
 
 ## Why Glide?
 
 AI "computer-use" agents are powerful, but the current options are **closed, tied to one vendor, or slow and expensive**:
 every click is another model call. Glide aims to fix that:
 
-- 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. 🚧 v0.2
+- 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. ✅ (main branch)
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
 - 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
-- 🛡️ **Safe by design:** a local Confirm step for risky actions (delete, send, purchase) that the model can't bypass, app allowlists, a kill-switch hotkey and an audit log. 🚧 v0.2
+- 🛡️ **Safety guardrails:** Glide asks you in the terminal before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
 - 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
 
@@ -44,7 +42,7 @@ every click is another model call. Glide aims to fix that:
 | | **Glide** | Closed desktop agents (e.g. OpenAI Skydive) | Other open-source agents |
 |---|---|---|---|
 | Open source | ✅ MIT / Apache-2.0 | ❌ | ✅ |
-| Bring any model, incl. local Ollama | 🚧 v0.2 | ❌ single vendor | varies |
+| Bring any model, incl. local Ollama | ✅ | ❌ single vendor | varies |
 | Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
 | Accessibility-tree element targeting | 🚧 v0.5 | varies | rare |
 | MCP server | 🚧 v0.3 | ❌ | some |
@@ -54,7 +52,7 @@ every click is another model call. Glide aims to fix that:
 
 ## Install (from source)
 
-Requires **Rust 1.89+**.
+Requires **Rust 1.94.1+**.
 
 **Linux build dependencies (Debian/Ubuntu):**
 
@@ -67,7 +65,7 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 ```
 
 > [!NOTE]
-> **Linux:** v0.1 needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
+> **Linux:** Glide currently needs an **X11 session**. Native Wayland (the GNOME and KDE default) is planned before v0.2.
 
 Prebuilt binaries and one-line installers are coming in v1.0.
 
@@ -82,14 +80,63 @@ glide scroll -- -5                         # scroll up
 glide --dry-run key cmd+shift+4            # print the action as JSON instead of running it
 ```
 
-Every command is a typed `Action` with a stable JSON form. The AI agent loop and recorded skills will use the same format.
+Every command is a typed `Action` with a stable JSON form. The AI agent loop (`glide do`) uses the same format, and recorded skills will too.
+
+## Let the AI drive (`glide do`)
+
+```bash
+# 100% local with Ollama (default): needs a vision model
+ollama pull qwen2.5vl:7b
+glide do "open the calculator and compute 12*34"
+
+# Claude (default model claude-opus-5-5); sign in with `ant auth login` or set ANTHROPIC_API_KEY
+glide do "rename the files on the desktop to lowercase" --provider anthropic
+
+# OpenAI (OPENAI_API_KEY is only sent to api.openai.com)
+OPENAI_API_KEY=... glide do "..." --provider openai --model <vision-model>
+
+# Any other OpenAI-compatible API: DeepSeek, OpenRouter, vLLM, LM Studio (use any placeholder key for local servers)
+GLIDE_API_KEY=... glide do "..." --provider openai --base-url https://api.deepseek.com/v1 --model <model>
+
+# Gemini (GEMINI_API_KEY is only sent to the default Gemini endpoint)
+GEMINI_API_KEY=... glide do "..." --provider gemini --model <gemini-model>
+
+# Show the first step it would take (screenshot is still sent to the model; nothing is clicked)
+glide --dry-run do "..."
+```
+
+`GLIDE_API_KEY` is a key for whichever provider you chose. It takes precedence over `api_key` in the config file, which takes precedence over the provider's own variable (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`).
+
+With a cloud provider, each step's screenshot is sent to that provider. Use Ollama to keep everything local.
+
+### How it stays safe
+
+- Glide asks **you** in the terminal before any step that matches its risk heuristic: risky words (*delete, send, purchase*, ...) in the model's description of the step, in typed text or in element names; risky key combos like `alt+f4`; pressing Enter; and typed text containing a newline. The model can't answer the confirmation for you.
+- **Ctrl+C** stops after the current step; press it twice to quit immediately.
+- Every step is written to an audit log (path printed at start; Glide warns if it can't create one).
+- The step limit defaults to 30 (`--max-steps`).
+
+> [!WARNING]
+> The risk heuristic is not a guarantee. Text on the screen (a web page, an email, a chat) can try to steer the model, and a harmful step that doesn't match the heuristic runs without asking. Watch the first runs, keep `--max-steps` low, use `--dry-run`, and don't run it on screens showing untrusted content with sensitive apps open.
+
+Optional config file at `~/.config/glide/config.toml` (Linux; `glide do --help` shows the flags):
+```toml
+[model]
+provider = "anthropic"   # ollama | openai | anthropic | gemini
+# model = "claude-opus-5-5"
+# base_url = "..."
+
+[safety]
+max_steps = 30
+# confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
+```
 
 ## Roadmap
 
 | Version | Feature | Status |
 |---|---|---|
 | v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
-| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 next |
+| v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 in progress (agent loop done; Wayland next) |
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | 🚧 |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |

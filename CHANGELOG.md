@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (v0.2)
+- `glide do "<task>"`: AI agent loop with screenshot → decide → safety check → act.
+- Providers: Ollama (default, local), OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Claude (official SDK, `claude-opus-5-5`), Gemini.
+- Safety: local confirmation for risky steps, Ctrl+C stop, JSONL audit log, step limit.
+- Screenshot coordinates are mapped to real screen coordinates, multi-monitor origin aware (HiDPI-aware on macOS; Windows uses a per-monitor DPI manifest).
+- **Breaking:** action JSON keys are strings (`"combo": ["ctrl","s"]` or `"ctrl+s"`); click `button`/`count` are optional.
+- MSRV is now Rust 1.94.1.
+
 ## 0.1.0 — 2026-12-18
 - Workspace with `glide-core`, `glide-capture`, `glide-input`, `glide-agent`.
 - `glide shot | click | type | key | scroll`, with `--dry-run`.

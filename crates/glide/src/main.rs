@@ -1,13 +1,47 @@
 mod cli;
+mod config;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use cli::{Cli, Command};
 use glide_capture::{Capturer, XcapCapturer};
 use glide_input::{EnigoDriver, InputDriver};
 
-fn main() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Do {
+        task,
+        provider,
+        model,
+        base_url,
+        max_steps,
+        config,
+    } = &cli.command
+    {
+        let code = match run_do(
+            cli.dry_run,
+            task,
+            *provider,
+            model.clone(),
+            base_url.clone(),
+            *max_steps,
+            config.as_deref(),
+        )
+        .await
+        {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                std::process::exit(1);
+            }
+        };
+        std::process::exit(code);
+    }
 
     if let Command::Shot { output, max_side } = &cli.command {
         if cli.dry_run {
@@ -17,9 +51,10 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
-        let mut frame = XcapCapturer
+        let screen = XcapCapturer
             .capture_primary()
             .context("screen capture failed")?;
+        let mut frame = screen.frame;
         if let Some(n) = max_side {
             frame = frame.downscale_to_max(*n);
         }
@@ -34,14 +69,198 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let action = cli
-        .command
-        .to_action()?
-        .expect("non-shot commands produce an action");
+    let Some(action) = cli.command.to_action()? else {
+        bail!("internal: no action");
+    };
     if cli.dry_run {
         println!("{}", serde_json::to_string(&action)?);
         return Ok(());
     }
     EnigoDriver::new()?.perform(&action)?;
     Ok(())
+}
+
+async fn run_do(
+    dry_run: bool,
+    task: &str,
+    provider: Option<config::Provider>,
+    model: Option<String>,
+    base_url: Option<String>,
+    max_steps: Option<u32>,
+    config_path: Option<&std::path::Path>,
+) -> Result<i32> {
+    use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
+    use glide_input::RecordingDriver;
+    use glide_safety::{AuditLog, Policy, TerminalConfirmer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mut cfg = config::load(config_path)?;
+    if let Some(p) = provider {
+        cfg.model.provider = p;
+    }
+    if model.is_some() {
+        cfg.model.model = model;
+    }
+    if base_url.is_some() {
+        cfg.model.base_url = base_url;
+    }
+    let resolved = config::resolve(&cfg.model)?;
+    if config::key_withheld(&cfg.model, &resolved) {
+        eprintln!("glide: not sending API key to non-local plain-http endpoint");
+    }
+    let provider = config::build_provider(&resolved)?;
+
+    let mut policy = Policy::default();
+    if let Some(words) = cfg.safety.confirm_words.clone() {
+        policy.confirm_words = words;
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        eprintln!("\nglide: stopping after the current step (Ctrl+C again to quit now)");
+    })?;
+
+    let mut audit = match config::dirs() {
+        Some(d) => match AuditLog::create(&d.data_dir().join("audit")) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("glide: WARNING: no audit log ({e}); steps will not be recorded");
+                None
+            }
+        },
+        None => {
+            eprintln!(
+                "glide: WARNING: no audit log (no home directory); steps will not be recorded"
+            );
+            None
+        }
+    };
+    if let Some(a) = &audit {
+        eprintln!("glide: audit log {}", a.path().display());
+    }
+    if dry_run {
+        eprintln!(
+            "glide: dry run: screenshots are still sent to the model; no mouse/keyboard input is performed"
+        );
+    }
+    let suffix = if dry_run {
+        " (dry run: no input sent)"
+    } else {
+        ""
+    };
+    eprintln!(
+        "glide: {:?} / {}{}",
+        resolved.provider, resolved.model, suffix
+    );
+
+    let mut real_input;
+    let mut dry_input = RecordingDriver::new();
+    let input: &mut dyn InputDriver = if dry_run {
+        &mut dry_input
+    } else {
+        real_input = EnigoDriver::new()?;
+        &mut real_input
+    };
+    let mut confirmer = TerminalConfirmer;
+    let mut on_step = |r: &StepRecord| eprintln!("{}", step_line(r));
+    let mut agent = Agent {
+        capturer: &XcapCapturer,
+        input,
+        model: provider.as_ref(),
+        policy: &policy,
+        confirmer: &mut confirmer,
+        audit: audit.as_mut(),
+        cancel,
+        options: AgentOptions {
+            max_steps: effective_max_steps(dry_run, max_steps, cfg.safety.max_steps),
+            ..AgentOptions::default()
+        },
+        on_step: &mut on_step,
+    };
+    Ok(match agent.run(task).await? {
+        Outcome::Done(summary) => {
+            println!("{}", glide_safety::sanitize(&summary, 2000));
+            0
+        }
+        Outcome::MaxSteps => {
+            eprintln!("glide: stopped after the step limit without finishing");
+            2
+        }
+        Outcome::Cancelled => {
+            eprintln!("glide: cancelled");
+            130
+        }
+    })
+}
+
+/// Step limit for `glide do`: an explicit --max-steps wins; a dry run defaults to 1.
+fn effective_max_steps(dry_run: bool, flag: Option<u32>, configured: u32) -> u32 {
+    match flag {
+        Some(n) => n,
+        None if dry_run => 1,
+        None => configured,
+    }
+}
+
+/// One progress line per step, with model-controlled text made terminal-safe.
+fn step_line(r: &glide_engine::StepRecord) -> String {
+    use glide_safety::sanitize;
+    let json = serde_json::to_string(&r.action).unwrap_or_default();
+    format!(
+        "[{}] {}\n    -> {}  ({}: {})",
+        r.step,
+        sanitize(&r.thought, 300),
+        sanitize(&json, 500),
+        r.decision,
+        sanitize(&r.result, 300)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glide_core::Action;
+    use glide_engine::StepRecord;
+
+    #[test]
+    fn dry_run_defaults_to_one_step() {
+        assert_eq!(effective_max_steps(true, None, 30), 1);
+        assert_eq!(effective_max_steps(true, Some(5), 30), 5);
+        assert_eq!(effective_max_steps(false, None, 30), 30);
+        assert_eq!(effective_max_steps(false, Some(7), 30), 7);
+    }
+
+    #[test]
+    fn step_line_strips_escapes_and_bidi() {
+        let r = StepRecord {
+            step: 1,
+            thought: "\x1b[2Jclick \u{202E}OK".into(),
+            action: Action::Type {
+                text: "a\x1b]0;pwn\x07b".into(),
+            },
+            decision: "allowed".into(),
+            result: "ok".into(),
+        };
+        let line = step_line(&r);
+        assert!(!line.contains('\x1b'), "{line:?}");
+        assert!(!line.contains('\u{202E}'), "{line:?}");
+        assert!(line.contains("click OK"), "{line:?}");
+    }
+
+    #[test]
+    fn step_line_truncates_long_thought() {
+        let r = StepRecord {
+            step: 1,
+            thought: "x".repeat(1000),
+            action: Action::Wait { ms: 1 },
+            decision: "allowed".into(),
+            result: "ok".into(),
+        };
+        assert!(!step_line(&r).contains(&"x".repeat(301)));
+    }
 }

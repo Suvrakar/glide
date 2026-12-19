@@ -1,4 +1,4 @@
-use crate::{CaptureError, Capturer, Frame};
+use crate::{CaptureError, Capturer, Frame, Screen};
 
 /// Captures the primary monitor using the `xcap` crate
 /// (X11 on Linux; native Wayland is not yet supported, DXGI/GDI on Windows, CoreGraphics on macOS).
@@ -20,7 +20,7 @@ fn wayland_session() -> bool {
 }
 
 impl Capturer for XcapCapturer {
-    fn capture_primary(&self) -> Result<Frame, CaptureError> {
+    fn capture_primary(&self) -> Result<Screen, CaptureError> {
         let wayland = wayland_session();
         let monitors = xcap::Monitor::all().map_err(|e| backend_error(e.to_string(), wayland))?;
         let monitor = monitors
@@ -32,7 +32,13 @@ impl Capturer for XcapCapturer {
             .capture_image()
             .map_err(|e| backend_error(e.to_string(), wayland))?;
         let (w, h) = img.dimensions();
-        Frame::new(w, h, img.into_raw())
+        let frame = Frame::new(w, h, img.into_raw())?;
+        Ok(Screen {
+            frame,
+            origin_x: monitor.x().unwrap_or(0),
+            origin_y: monitor.y().unwrap_or(0),
+            scale_factor: monitor.scale_factor().unwrap_or(1.0),
+        })
     }
 }
 
@@ -57,7 +63,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real display"]
     fn captures_primary_monitor() {
-        let f = XcapCapturer.capture_primary().unwrap();
-        assert!(f.width > 0 && f.height > 0);
+        let s = XcapCapturer.capture_primary().unwrap();
+        assert!(s.frame.width > 0 && s.frame.height > 0);
     }
 }

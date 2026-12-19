@@ -31,7 +31,7 @@ fn dry_run_key_parses_combo() {
         .args(["--dry-run", "key", "ctrl+s"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(r#""combo":["ctrl",{"char":"s"}]"#));
+        .stdout(predicate::str::contains(r#""combo":["ctrl","s"]"#));
 }
 
 #[test]
@@ -72,4 +72,30 @@ fn dry_run_shot_does_not_capture() {
     let created = dir.join("x.png").exists();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(!created, "dry-run must not write x.png");
+}
+
+#[test]
+fn do_help_lists_provider_options() {
+    glide()
+        .args(["do", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--provider"))
+        .stdout(predicate::str::contains("ollama"))
+        .stdout(predicate::str::contains("anthropic"));
+}
+
+#[test]
+fn do_with_missing_required_model_fails_cleanly() {
+    let cfg = std::env::temp_dir().join(format!("glide-empty-cfg-{}.toml", std::process::id()));
+    std::fs::write(&cfg, "").unwrap();
+    glide()
+        .args(["--dry-run", "do", "x", "--provider", "openai", "--config"])
+        .arg(&cfg)
+        .env_remove("GLIDE_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--model"));
+    let _ = std::fs::remove_file(&cfg);
 }

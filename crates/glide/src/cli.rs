@@ -43,13 +43,29 @@ pub enum Command {
         #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
         dx: i32,
     },
+    /// Let the AI do a task on your desktop, e.g. glide do "open the calculator".
+    Do {
+        /// What you want done, in plain words.
+        task: String,
+        #[arg(long, value_enum)]
+        provider: Option<crate::config::Provider>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        max_steps: Option<u32>,
+        /// Config file (default: <config dir>/glide/config.toml).
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+    },
 }
 
 impl Command {
     /// Converts an input command into an `Action`. `Shot` returns `None`.
     pub fn to_action(&self) -> Result<Option<Action>> {
         Ok(Some(match self {
-            Command::Shot { .. } => return Ok(None),
+            Command::Shot { .. } | Command::Do { .. } => return Ok(None),
             Command::Click {
                 x,
                 y,
