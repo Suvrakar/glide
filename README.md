@@ -63,13 +63,17 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 glide --version
 ```
 
-**2. Pick an AI model.** Glide sends a screenshot to a vision model every step, so speed depends on your hardware:
+This installs both the command line and the desktop app: next, run `glide setup` (step 2), or open the app with `glide gui`.
 
-| Your computer | Use | Setup |
+**2. Pick an AI model: run `glide setup`.** It asks which provider to use, suggests a model, reads your API key **hidden**, tests it with one short request and saves it (owner-only). Glide sends a screenshot to a vision model every step, so speed depends on your hardware:
+
+| Your computer | Pick in `glide setup` | Notes |
 |---|---|---|
-| NVIDIA/AMD GPU with 8 GB+ VRAM, or Apple Silicon | **Ollama, 100% local and free** | `ollama pull qwen2.5vl:7b` (the default, no flags needed) |
-| No dedicated GPU (most office laptops) | **A cloud model** (fast, pay per use) | Claude: `ant auth login` or `export ANTHROPIC_API_KEY=...`, then add `--provider anthropic` |
-| | | or any OpenAI-compatible API: `export GLIDE_API_KEY=...`, add `--provider openai --model <vision-model>` |
+| No dedicated GPU (most office laptops) | **Gemini** (free tier) or **Claude** | Free Gemini key: <https://aistudio.google.com/apikey> |
+| NVIDIA/AMD GPU with 8 GB+ VRAM, or Apple Silicon | **Ollama, 100% local and free** | First `ollama pull qwen2.5vl:7b` |
+| Any OpenAI-compatible API (OpenAI, DeepSeek, OpenRouter, LM Studio) | **OpenAI-compatible** | Enter the base URL and a vision model |
+
+Prefer clicking? `glide gui` opens the [desktop app](#desktop-app-glide-gui), whose Settings tab does the same. Flags (`--provider`, `--model`) and environment variables (`GLIDE_API_KEY`, `ANTHROPIC_API_KEY`, ...) still work and override the file.
 
 > [!WARNING]
 > Local vision models on a CPU-only machine are **very slow**: a single step can take several minutes or time out. If you have no GPU, use a cloud model, or try the smaller `--model qwen2.5vl:3b`.
@@ -102,6 +106,8 @@ glide do "export this invoice as PDF" --save invoice.yaml
 glide run invoice.yaml
 ```
 
+**Or use the app:** `glide gui` does all of the above in a window: type a task, watch each step with the screenshot the AI saw, and click Allow/Deny on risky steps. See [Desktop app](#desktop-app-glide-gui).
+
 **More:** drive your desktop from Claude Code/Codex/Cursor ([MCP](#use-glide-from-claude-code-codex-or-cursor-mcp)), speak tasks ([Voice](#voice-local-speech-to-text)), or guarantee nothing leaves your machine ([Offline mode](#offline-mode)).
 
 **Troubleshooting**
@@ -113,6 +119,40 @@ glide run invoice.yaml
 | Screenshot fails on Linux | Wayland: approve the dialog. X11: run inside an X11 session, or force a backend with `GLIDE_BACKEND=x11` / `portal` |
 | Clicks land in the wrong place | Report it with your OS, display scaling and `glide shot` output; try `--no-a11y` |
 | Risky steps are denied without asking (MCP) | Install `zenity` (Linux) so Glide can show its confirmation dialog |
+
+## First-time setup (`glide setup`)
+
+```bash
+glide setup                      # writes GLIDE_CONFIG or ~/.config/glide/config.toml
+glide setup --config ./my.toml   # another file
+```
+
+1. Choose a provider: Google Gemini (free tier), Anthropic Claude, any OpenAI-compatible API, or local Ollama.
+2. Accept the suggested model (`gemini-2.5-flash`, `claude-opus-5-5`, `qwen2.5vl:7b`) or type another; OpenAI-compatible APIs ask for the base URL and a model. For Ollama on a machine without a GPU, use `qwen2.5vl:3b` or a cloud model.
+3. Paste the API key. It is not echoed and never printed. Enter keeps a key already saved for the same provider and URL; for Claude, Enter means "use `ant auth login` / `ANTHROPIC_API_KEY`".
+4. Glide sends **one short text-only request** (no screenshot) to check the model and key. If it fails, you are asked whether to save anyway.
+5. Only `[model]` is changed; comments and other sections are kept. The file is written with mode 0600 (owner-only). A saved key is never kept when you switch provider or URL, and `preset = "offline"` is removed when you pick a cloud provider.
+
+`glide setup` needs an interactive terminal. `GLIDE_API_KEY` in your environment still overrides the saved key (setup tells you).
+
+## Desktop app (`glide gui`)
+
+```bash
+glide gui
+```
+
+A small window (egui, OpenGL) with three tabs:
+
+- **Do a task:** type the task, see the provider/model from your config, choose **Dry run** (on by default when the app opens: nothing is clicked or typed, but screenshots still go to the model) and the step limit, then **Go**. **Stop** ends the run after the current step (like Ctrl+C). Each step shows the model's thought (sanitized), the action and the decision/result, next to the latest screenshot the AI saw with its click target marked in red.
+- **Risky steps are confirmed in the app.** The window comes back and shows the reason and the action first and the model's own words last, labelled untrusted. **Deny is the default:** Enter and Escape deny, keyboard keys can never press Allow, and Allow only counts a mouse click (and only after the question has been visible for 0.6 s). There is no "allow all". Stop or closing the window while a question is open denies it.
+- **Skills:** lists `*.yaml` skills from `~/.config/glide/skills` (your config directory) and `./skills/examples`; pick one, fill in its parameters and **Go** (with its own Dry run switch). Replays use the same policy, confirmations and audit log as `glide run`.
+- **Settings:** provider, model, base URL, API key (masked; leave empty to keep the saved one), accessibility tree on/off (`[gui] a11y`) and max steps (`[safety] max_steps`). **Test** sends one short text request; **Save** uses the same owner-only writer as `glide setup`.
+
+Every run is written to the audit log, as with `glide do`.
+
+**The app stays out of the AI's way.** During a real (non-dry) run Glide minimizes its own window before the first screenshot, restores it only to ask you about a risky step (and minimizes again before the step runs) and comes back when the run ends. The task also tells the model "The Glide window is not part of the task." On Wayland, minimizing and restoring depend on the compositor: GNOME minimizes but may not bring a minimized window back to the front on its own; if a run seems stuck, click Glide in the dock or taskbar to answer its question. In a dry run the window stays visible (the model may see it).
+
+The app is part of the default build (`cargo feature gui`); `cargo install glide-agent --no-default-features` leaves it out. It loads OpenGL/EGL, Wayland/X11 and xkbcommon at run time, which every Linux desktop has.
 
 ## Install
 
@@ -133,7 +173,7 @@ irm https://raw.githubusercontent.com/Suvrakar/glide/main/install.ps1 | iex
 
 The scripts download the archive for your platform from the latest GitHub release, check it against the release's `SHA256SUMS`, and install `glide` to `~/.local/bin` (`$GLIDE_INSTALL_DIR` to override) or `%LOCALAPPDATA%\glide\bin` on Windows (added to your user PATH). They never use sudo or admin rights. Add `--dry-run` to `install.sh` (`sh -s -- --dry-run` when piping) to see what it would download.
 
-The Linux binary is built on Ubuntu 24.04 and needs glibc 2.39+ plus the shared libraries `libxdo3 libpipewire-0.3-0t64 libgbm1 libwayland-client0 libxcb1` (Debian/Ubuntu package names). On other distributions, build from source.
+The Linux binary is built on Ubuntu 24.04 and needs glibc 2.39+ plus the shared libraries `libxdo3 libpipewire-0.3-0t64 libgbm1 libwayland-client0 libxcb1` (Debian/Ubuntu package names); the desktop app (`glide gui`) also loads `libegl1` and `libxkbcommon0` (plus `libxkbcommon-x11-0` on X11) at run time. On other distributions, build from source.
 
 ### From source
 
@@ -237,6 +277,9 @@ max_steps = 30
 # max_seconds = 30       # 1-300
 # auto_stop = false      # also stop after 1.5 s of silence
 # device = "USB"         # part of the microphone's name (glide voice devices)
+
+[gui]                    # `glide gui` (see "Desktop app")
+# a11y = true            # read the accessibility tree during app runs
 ```
 
 ### Accessibility tree (element targeting)
@@ -424,7 +467,7 @@ Tip: these sizes assume a GPU. On a CPU-only laptop a 7B vision model can take *
 | v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 agent loop done; native Wayland implemented, verification pending |
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | ✅ implemented (main branch); verification on real clients pending |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | ✅ implemented (main branch); real-hardware verification pending |
-| v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 a11y targeting implemented for Linux X11/Windows, unverified on real desktops; Wayland, macOS and overlay UI pending |
+| v0.5 | 🎯 Accessibility-tree targeting, desktop app | 🚧 a11y targeting implemented for Linux X11/Windows, unverified on real desktops; desktop app (`glide gui`) and `glide setup` implemented, real-hardware verification pending; Wayland/macOS a11y pending |
 | v0.6 | 🎙️ Voice commands and a fully offline mode | ✅ implemented (main branch); real-hardware voice verification pending |
 | v1.0 | 📦 Installers, docs site, community skill library | 🚧 release workflow, installers and docs site in place (no binaries until the next tagged release); skill library planned |
 
