@@ -710,12 +710,17 @@ mod tests {
         let p = d.join("sub").join("config.toml");
         write_private(&p, "a = 1\n").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 1\n");
+        // An existing world-readable file becomes owner-only too (Unix).
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // An existing world-readable file becomes owner-only too.
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-            write_private(&p, "a = 2\n").unwrap();
+        }
+        // Replacing an existing file works on every OS.
+        write_private(&p, "a = 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
