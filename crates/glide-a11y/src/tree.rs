@@ -59,11 +59,32 @@ impl ElementTree {
     /// Finds the element an `ElementRef` names: the element at `path` if its
     /// name matches, else the single element with that role and name.
     pub fn resolve(&self, r: &ElementRef) -> Result<&Element, ResolveError> {
+        self.resolve_by(r, &|s| s.to_string())
+    }
+
+    /// Like [`ElementTree::resolve`], but a name also matches when it equals
+    /// `display(element name)`, the form the model was shown (cleaned and
+    /// truncated), with or without a trailing "…".
+    pub fn resolve_by(
+        &self,
+        r: &ElementRef,
+        display: &dyn Fn(&str) -> String,
+    ) -> Result<&Element, ResolveError> {
+        let name_ok = |e: &Element| {
+            if same_name(&e.name, &r.name) {
+                return true;
+            }
+            let shown = display(&e.name);
+            same_name(&shown, &r.name)
+                || shown
+                    .strip_suffix('…')
+                    .is_some_and(|s| same_name(s, &r.name))
+        };
         if !r.path.is_empty() {
             if let Some(e) = self
                 .elements
                 .iter()
-                .find(|e| e.path == r.path && same_name(&e.name, &r.name))
+                .find(|e| e.path == r.path && name_ok(e))
             {
                 return Ok(e);
             }
@@ -71,13 +92,26 @@ impl ElementTree {
         let matches: Vec<&Element> = self
             .elements
             .iter()
-            .filter(|e| same_name(&e.name, &r.name) && role_matches(&r.role, &e.role))
+            .filter(|e| name_ok(e) && role_matches(&r.role, &e.role))
             .collect();
         match matches.len() {
             0 => Err(ResolveError::NotFound),
             1 => Ok(matches[0]),
             n => Err(ResolveError::Ambiguous(n)),
         }
+    }
+
+    /// Up to `max` elements whose path is a strict prefix of `e`'s path
+    /// (its interactive ancestors in the tree), nearest first.
+    pub fn ancestors(&self, e: &Element, max: usize) -> Vec<&Element> {
+        let mut out: Vec<&Element> = self
+            .elements
+            .iter()
+            .filter(|a| a.path.len() < e.path.len() && e.path.starts_with(&a.path))
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
+        out.truncate(max);
+        out
     }
 
     /// The smallest element whose bounds contain `p` (screen pixels).
@@ -145,6 +179,17 @@ impl A11yProvider for FakeProvider {
             t.truncated = true;
         }
         Ok(t)
+    }
+}
+
+/// Most chars kept of a name or role read from an app.
+pub const MAX_TEXT_CHARS: usize = 1024;
+
+/// `s` cut to at most `max` chars (backends use it on app-supplied text).
+pub fn cap_text(s: String, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s,
     }
 }
 
@@ -248,6 +293,72 @@ mod tests {
                 .path,
             vec![0, 2]
         );
+    }
+
+    #[test]
+    fn resolves_by_the_displayed_form_of_a_name() {
+        let long = format!("Export {} now", "x".repeat(80));
+        let t = ElementTree {
+            app: "a".into(),
+            elements: vec![
+                element("push button", &long, r(0, 0, 10, 10), &[0]),
+                element("link", "Say \"hi\"", r(20, 0, 10, 10), &[1]),
+            ],
+            truncated: false,
+        };
+        let shown = |s: &str| {
+            let mut c: String = s.replace('"', "'").chars().take(60).collect();
+            if s.chars().count() > 60 {
+                c.push('…');
+            }
+            c
+        };
+        let cut: String = long.chars().take(60).collect();
+        for name in [format!("{cut}…"), cut.clone(), long.clone()] {
+            assert_eq!(
+                t.resolve_by(&eref("push button", &name, &[]), &shown)
+                    .unwrap()
+                    .path,
+                vec![0]
+            );
+        }
+        assert_eq!(
+            t.resolve_by(&eref("link", "Say 'hi'", &[]), &shown)
+                .unwrap()
+                .path,
+            vec![1]
+        );
+        // Plain resolve only takes the real name.
+        assert!(t.resolve(&eref("link", "Say 'hi'", &[])).is_err());
+    }
+
+    #[test]
+    fn ancestors_are_path_prefixes_nearest_first() {
+        let t = ElementTree {
+            app: "a".into(),
+            elements: vec![
+                element("menu", "Edit", r(0, 0, 100, 100), &[0]),
+                element("menu item", "Delete", r(0, 0, 100, 20), &[0, 3]),
+                element("push button", "", r(2, 2, 10, 10), &[0, 3, 0]),
+                element("menu item", "Other", r(0, 20, 100, 20), &[0, 4]),
+            ],
+            truncated: false,
+        };
+        let icon = &t.elements[2];
+        let names: Vec<&str> = t
+            .ancestors(icon, 2)
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Delete", "Edit"]);
+        assert_eq!(t.ancestors(icon, 1).len(), 1);
+        assert!(t.ancestors(&t.elements[0], 2).is_empty());
+    }
+
+    #[test]
+    fn cap_text_counts_chars() {
+        assert_eq!(cap_text("ééé".into(), 2), "éé");
+        assert_eq!(cap_text("ab".into(), 5), "ab");
     }
 
     #[test]

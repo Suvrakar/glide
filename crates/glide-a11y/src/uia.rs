@@ -3,7 +3,7 @@
 //! Runs on a [`crate::ThreadedProvider`] thread: `UIAutomation::new()`
 //! initialises COM (multithreaded) on that thread and the COM objects never
 //! leave it.
-use crate::{A11yError, Backend, Element, ElementTree};
+use crate::{cap_text, A11yError, Backend, Element, ElementTree, MAX_TEXT_CHARS};
 use glide_core::Rect;
 use std::time::{Duration, Instant};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
@@ -83,13 +83,14 @@ impl UiaBackend {
 
     fn element(&self, el: &UIElement, path: &[usize]) -> Option<Element> {
         let role = format!("{:?}", el.get_control_type().ok()?).to_lowercase();
-        let name = el.get_name().unwrap_or_default();
+        let name = cap_text(el.get_name().unwrap_or_default(), MAX_TEXT_CHARS);
         let focusable = el.is_keyboard_focusable().unwrap_or(false);
         if !crate::platform::windows_interactive(&role) && !(focusable && !name.trim().is_empty()) {
             return None;
         }
         let r = el.get_bounding_rectangle().ok()?;
-        let (w, h) = (r.get_right() - r.get_left(), r.get_bottom() - r.get_top());
+        let w = r.get_right().checked_sub(r.get_left())?;
+        let h = r.get_bottom().checked_sub(r.get_top())?;
         if w <= 0 || h <= 0 {
             return None;
         }
@@ -115,7 +116,7 @@ impl Backend for UiaBackend {
         let deadline = Instant::now() + DEADLINE;
         let window = self.top_window()?;
         let mut tree = ElementTree {
-            app: window.get_name().unwrap_or_default(),
+            app: cap_text(window.get_name().unwrap_or_default(), MAX_TEXT_CHARS),
             ..ElementTree::default()
         };
         let mut visited = 0usize;
@@ -140,6 +141,10 @@ impl Backend for UiaBackend {
             if path.len() >= MAX_DEPTH {
                 tree.truncated = true;
                 continue;
+            }
+            if Instant::now() > deadline {
+                tree.truncated = true;
+                break;
             }
             for (i, child) in self.children(&el).into_iter().enumerate().rev() {
                 let mut p = path.clone();

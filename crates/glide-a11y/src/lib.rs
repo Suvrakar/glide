@@ -12,6 +12,6 @@ pub use platform::platform_provider;
 pub use threaded::{Backend, ThreadedProvider};
 
 pub use tree::{
-    element, A11yError, A11yProvider, Element, ElementTree, FakeProvider, NullProvider,
-    ResolveError,
+    cap_text, element, A11yError, A11yProvider, Element, ElementTree, FakeProvider, NullProvider,
+    ResolveError, MAX_TEXT_CHARS,
 };

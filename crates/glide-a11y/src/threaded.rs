@@ -1,8 +1,9 @@
 //! Runs a blocking accessibility backend on its own thread, with a timeout.
 use crate::{A11yError, A11yProvider, ElementTree};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A backend that lives on one thread (it may hold non-`Send` COM or D-Bus state).
 pub trait Backend {
@@ -16,17 +17,31 @@ struct Request {
     reply: mpsc::SyncSender<Reply>,
 }
 
+/// Pause after a timed-out snapshot before the backend is asked again.
+pub const DEFAULT_BACKOFF: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Health {
+    /// Set for good: the backend can't start or its thread is gone.
+    dead: Option<String>,
+    /// After a timeout: no requests before this instant.
+    paused_until: Option<Instant>,
+}
+
 /// An [`A11yProvider`] whose backend runs on a dedicated thread.
 ///
 /// A snapshot that takes longer than `timeout` returns [`A11yError::Timeout`]
-/// and disables the provider: every later call returns `Unavailable` at once,
-/// so a hung backend costs the agent at most one timeout. A backend that fails
-/// to start, or a thread that dies, disables it the same way.
+/// and pauses the provider: calls return `Unavailable` at once until the
+/// backoff has passed *and* the slow request has finished, so a hung backend
+/// costs the agent at most one timeout and never piles up requests. A backend
+/// that fails to start, or a thread that dies, disables it for good.
 pub struct ThreadedProvider {
     tx: Sender<Request>,
     timeout: Duration,
-    /// Why the provider was disabled; `None` while it works.
-    disabled: Mutex<Option<String>>,
+    backoff: Duration,
+    /// Requests sent and not yet answered by the backend thread.
+    pending: Arc<AtomicUsize>,
+    health: Mutex<Health>,
 }
 
 impl ThreadedProvider {
@@ -37,6 +52,8 @@ impl ThreadedProvider {
         F: FnOnce() -> Result<B, A11yError> + Send + 'static,
     {
         let (tx, rx) = mpsc::channel::<Request>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let thread_pending = pending.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("glide-a11y-{name}"))
             .spawn(move || {
@@ -47,32 +64,63 @@ impl ThreadedProvider {
                         Err(e) => Err(A11yError::Unavailable(e.to_string())),
                     };
                     let _ = req.reply.send(r);
+                    thread_pending.fetch_sub(1, Ordering::SeqCst);
                 }
             });
-        let disabled = match spawned {
-            Ok(_) => None,
-            Err(e) => Some(format!("could not start thread: {e}")),
-        };
+        let dead = spawned
+            .err()
+            .map(|e| format!("could not start thread: {e}"));
         ThreadedProvider {
             tx,
             timeout,
-            disabled: Mutex::new(disabled),
+            backoff: DEFAULT_BACKOFF,
+            pending,
+            health: Mutex::new(Health {
+                dead,
+                paused_until: None,
+            }),
         }
     }
 
-    fn disable(&self, why: String) {
-        if let Ok(mut d) = self.disabled.lock() {
-            d.get_or_insert(why);
+    /// Sets the pause after a timeout (default [`DEFAULT_BACKOFF`]).
+    pub fn with_backoff(mut self, backoff: Duration) -> ThreadedProvider {
+        self.backoff = backoff;
+        self
+    }
+
+    fn kill(&self, why: &str) -> A11yError {
+        if let Ok(mut h) = self.health.lock() {
+            h.dead.get_or_insert_with(|| why.to_string());
         }
+        A11yError::Unavailable(why.to_string())
+    }
+
+    /// `Err` while dead or paused; clears a pause that is over.
+    fn check(&self) -> Result<(), A11yError> {
+        let mut h = self
+            .health
+            .lock()
+            .map_err(|_| A11yError::Unavailable("provider state poisoned".into()))?;
+        if let Some(why) = &h.dead {
+            return Err(A11yError::Unavailable(why.clone()));
+        }
+        if let Some(until) = h.paused_until {
+            if Instant::now() < until || self.pending.load(Ordering::SeqCst) > 0 {
+                return Err(A11yError::Unavailable(
+                    "paused after a slow snapshot".into(),
+                ));
+            }
+            h.paused_until = None;
+        }
+        Ok(())
     }
 }
 
 impl A11yProvider for ThreadedProvider {
     fn snapshot(&self, max_elements: usize) -> Result<ElementTree, A11yError> {
-        if let Some(why) = self.disabled.lock().ok().and_then(|d| d.clone()) {
-            return Err(A11yError::Unavailable(why));
-        }
+        self.check()?;
         let (reply, rx) = mpsc::sync_channel(1);
+        self.pending.fetch_add(1, Ordering::SeqCst);
         if self
             .tx
             .send(Request {
@@ -81,26 +129,19 @@ impl A11yProvider for ThreadedProvider {
             })
             .is_err()
         {
-            self.disable("backend thread stopped".into());
-            return Err(A11yError::Unavailable("backend thread stopped".into()));
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return Err(self.kill("backend thread stopped"));
         }
         match rx.recv_timeout(self.timeout) {
-            Ok(Err(A11yError::Unavailable(why))) => {
-                self.disable(why.clone());
-                Err(A11yError::Unavailable(why))
-            }
+            Ok(Err(A11yError::Unavailable(why))) => Err(self.kill(&why)),
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) => {
-                self.disable(format!(
-                    "a snapshot took longer than {} ms",
-                    self.timeout.as_millis()
-                ));
+                if let Ok(mut h) = self.health.lock() {
+                    h.paused_until = Some(Instant::now() + self.backoff);
+                }
                 Err(A11yError::Timeout)
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                self.disable("backend thread stopped".into());
-                Err(A11yError::Unavailable("backend thread stopped".into()))
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(self.kill("backend thread stopped")),
         }
     }
 }
@@ -182,11 +223,47 @@ mod tests {
     }
 
     #[test]
-    fn timeout_disables_the_provider() {
+    fn timeout_pauses_the_provider() {
         let p = ThreadedProvider::spawn("t", Duration::from_millis(50), || Ok(Slow));
         assert_eq!(p.snapshot(10), Err(A11yError::Timeout));
         let start = Instant::now();
         assert!(matches!(p.snapshot(10), Err(A11yError::Unavailable(_))));
         assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    /// Slow (300 ms) on its first snapshot only.
+    struct SlowOnce(u32);
+    impl Backend for SlowOnce {
+        fn snapshot(&mut self, _max: usize) -> Result<ElementTree, A11yError> {
+            self.0 += 1;
+            if self.0 == 1 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Ok(ElementTree::default())
+        }
+    }
+
+    #[test]
+    fn re_enables_after_backoff_once_the_slow_request_is_done() {
+        let p = ThreadedProvider::spawn("t", Duration::from_millis(50), || Ok(SlowOnce(0)))
+            .with_backoff(Duration::from_millis(100));
+        assert_eq!(p.snapshot(10), Err(A11yError::Timeout));
+        // Backoff over (t≈150 ms) but the slow request is still running: still paused,
+        // and no second request is queued behind it.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(matches!(p.snapshot(10), Err(A11yError::Unavailable(_))));
+        // t≈450 ms: request finished and backoff over: works again.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(p.snapshot(10).is_ok());
+        assert!(p.snapshot(10).is_ok());
+    }
+
+    #[test]
+    fn stays_paused_during_backoff() {
+        let p = ThreadedProvider::spawn("t", Duration::from_millis(50), || Ok(SlowOnce(0)))
+            .with_backoff(Duration::from_secs(60));
+        assert_eq!(p.snapshot(10), Err(A11yError::Timeout));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(matches!(p.snapshot(10), Err(A11yError::Unavailable(_))));
     }
 }

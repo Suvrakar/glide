@@ -4,7 +4,7 @@
 //! brings zbus 6, so this talks to the few AT-SPI interfaces it needs itself.
 //! It runs on a [`crate::ThreadedProvider`] thread and drives zbus with
 //! `zbus::block_on`, never inside another async runtime.
-use crate::{A11yError, Backend, Element, ElementTree};
+use crate::{cap_text, A11yError, Backend, Element, ElementTree, MAX_TEXT_CHARS};
 use glide_core::Rect;
 use std::time::{Duration, Instant};
 use zbus::{Connection, OwnedObjectPath};
@@ -26,6 +26,8 @@ const MAX_NODES: usize = 4000;
 const MAX_DEPTH: usize = 64;
 const MAX_APPS: usize = 200;
 const MAX_WINDOWS_PER_APP: usize = 50;
+/// Children read per node (huge lists and tables are cut).
+const MAX_CHILDREN: usize = 500;
 
 const ROLE_TEXT: u32 = 61;
 const ROLE_TABLE_CELL: u32 = 56;
@@ -184,7 +186,9 @@ impl AtspiBackend {
     }
 
     async fn children(&self, node: &Ref) -> zbus::Result<Vec<Ref>> {
-        self.call(node, ACCESSIBLE, "GetChildren", &()).await
+        let mut c: Vec<Ref> = self.call(node, ACCESSIBLE, "GetChildren", &()).await?;
+        c.truncate(MAX_CHILDREN);
+        Ok(c)
     }
 
     async fn states(&self, node: &Ref) -> zbus::Result<StateSet> {
@@ -213,7 +217,7 @@ impl AtspiBackend {
             .await?;
         let body = reply.body();
         let v: zbus::Variant<'_> = body.deserialize()?;
-        String::try_from(&v)
+        String::try_from(&v).map(|n| cap_text(n, MAX_TEXT_CHARS))
     }
 
     async fn extents(&self, node: &Ref) -> zbus::Result<(i32, i32, i32, i32)> {
@@ -222,17 +226,25 @@ impl AtspiBackend {
     }
 
     /// The first top-level window of any app that has the ACTIVE state.
-    async fn active_window(&self) -> Result<(Ref, String), A11yError> {
+    async fn active_window(&self, deadline: Instant) -> Result<(Ref, String), A11yError> {
+        let late =
+            || A11yError::Backend("AT-SPI: no active window found before the deadline".into());
         let root: Ref = (
             REGISTRY.to_string(),
             OwnedObjectPath::try_from(ROOT_PATH).map_err(backend)?,
         );
         let apps = self.children(&root).await.map_err(backend)?;
         for app in apps.iter().take(MAX_APPS) {
+            if Instant::now() > deadline {
+                return Err(late());
+            }
             let Ok(windows) = self.children(app).await else {
                 continue;
             };
             for w in windows.iter().take(MAX_WINDOWS_PER_APP) {
+                if Instant::now() > deadline {
+                    return Err(late());
+                }
                 if self.states(w).await.is_ok_and(|s| s.active()) {
                     let name = self.name(w).await.unwrap_or_default();
                     return Ok((w.clone(), name));
@@ -246,7 +258,7 @@ impl AtspiBackend {
 
     async fn walk(&self, max_elements: usize) -> Result<ElementTree, A11yError> {
         let deadline = Instant::now() + DEADLINE;
-        let (window, app) = self.active_window().await?;
+        let (window, app) = self.active_window(deadline).await?;
         let mut tree = ElementTree {
             app,
             ..ElementTree::default()
@@ -279,6 +291,10 @@ impl AtspiBackend {
                 tree.truncated = true;
                 continue;
             }
+            if Instant::now() > deadline {
+                tree.truncated = true;
+                break;
+            }
             let children = self.children(&node).await.unwrap_or_default();
             for (i, child) in children.into_iter().enumerate().rev() {
                 let mut p = path.clone();
@@ -307,6 +323,7 @@ impl AtspiBackend {
             None => self
                 .role_name_of(node)
                 .await
+                .map(|r| cap_text(r, MAX_TEXT_CHARS))
                 .unwrap_or_else(|_| "unknown".into()),
         };
         tree.elements.push(Element {
