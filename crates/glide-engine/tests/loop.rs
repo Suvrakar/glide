@@ -50,6 +50,7 @@ struct Harness {
     cancel: Arc<AtomicBool>,
     steps: Vec<StepRecord>,
     retry_backoff_ms: u64,
+    keep_shots: bool,
 }
 
 impl Harness {
@@ -62,6 +63,7 @@ impl Harness {
             cancel: Arc::new(AtomicBool::new(false)),
             steps: vec![],
             retry_backoff_ms: 0,
+            keep_shots: false,
         }
     }
 
@@ -97,6 +99,7 @@ impl Harness {
             options: AgentOptions {
                 max_steps,
                 retry_backoff_ms: self.retry_backoff_ms,
+                keep_shots: self.keep_shots,
                 ..AgentOptions::default()
             },
             on_step: &mut on_step,
@@ -510,4 +513,21 @@ async fn maps_into_driver_input_space_when_declared() {
         }
         other => panic!("expected click, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn keep_shots_only_for_point_actions() {
+    const TYPE: &str = r#"{"thought":"type","action":{"type":"type","text":"hi"}}"#;
+    let model = Scripted::new(&[CLICK, TYPE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.keep_shots = true;
+    h.run(&model, 10).await.unwrap();
+    assert!(h.steps[0].shot.is_some());
+    assert!(h.steps[1].shot.is_none());
+    assert!(h.steps[2].shot.is_none());
+    // Off by default.
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    assert!(h.steps[0].shot.is_none());
 }

@@ -4,7 +4,7 @@
 //! `{{param}}` and declare it under `params:`.
 use crate::{make_target, Gray, Skill, SkillError, Step, MAX_DESCRIPTION_CHARS, MAX_INTENT_CHARS};
 use glide_core::{Action, Point, Target};
-use glide_engine::StepRecord;
+use glide_engine::{StepRecord, DECISION_ALLOWED, DECISION_CONFIRMED};
 use glide_safety::sanitize;
 
 /// The point a step's template targets: a click's or scroll's point, or a
@@ -51,7 +51,7 @@ pub fn skill_from_trace(
     }
     let mut steps = Vec::new();
     for r in records {
-        let executed = r.decision == "allowed" || r.decision == "confirmed";
+        let executed = r.decision == DECISION_ALLOWED || r.decision == DECISION_CONFIRMED;
         if !executed || r.result != "ok" || matches!(r.action, Action::Done { .. }) {
             continue;
         }
@@ -159,7 +159,9 @@ mod tests {
         ];
         let s = skill_from_trace("demo", "do the thing", &trace).unwrap();
         assert_eq!(s.steps.len(), 2);
-        assert!(s.steps[0].target.is_some());
+        let t = s.steps[0].target.as_ref().unwrap();
+        assert_eq!(t.fallback_point, [50, 40]);
+        assert_eq!(t.shot_size, [200, 120]);
         assert!(s.steps[1].target.is_none());
         assert_eq!(s.description, "do the thing");
         assert_eq!(s.steps[0].intent, "thought 1");

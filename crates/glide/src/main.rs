@@ -19,6 +19,7 @@ async fn main() -> Result<()> {
         config,
         save,
         name,
+        force,
     } = &cli.command
     {
         let code = match run_do(
@@ -30,6 +31,7 @@ async fn main() -> Result<()> {
             *max_steps,
             config.as_deref(),
             save.as_deref().map(|p| (p, name.as_deref())),
+            *force,
         )
         .await
         {
@@ -185,6 +187,7 @@ async fn run_do(
     max_steps: Option<u32>,
     config_path: Option<&std::path::Path>,
     save: Option<(&std::path::Path, Option<&str>)>,
+    force: bool,
 ) -> Result<i32> {
     use glide_capture::Capturer;
     use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
@@ -201,6 +204,9 @@ async fn run_do(
                 glide_skills::MAX_NAME_CHARS
             );
         }
+    }
+    if let Some((path, _)) = save {
+        check_save_path(path, force).map_err(anyhow::Error::msg)?;
     }
     let mut cfg = config::load(config_path)?;
     if let Some(p) = provider {
@@ -320,24 +326,118 @@ async fn run_do(
     };
     if let (Some((path, _)), Some(name)) = (save, skill_name) {
         if matches!(outcome, Outcome::Done(_)) {
-            let skill = glide_skills::skill_from_trace(&name, task, &records)?;
-            glide_skills::save(&skill, path)?;
-            eprintln!(
-                "glide: saved skill `{}` ({} steps) to {}",
-                glide_safety::sanitize(&skill.name, 200),
-                skill.steps.len(),
-                path.display()
-            );
-            if dry_run {
-                eprintln!(
-                    "glide: note: this was a dry run, so the saved steps were planned, not performed"
-                );
+            let saved = glide_skills::skill_from_trace(&name, task, &records)
+                .and_then(|skill| glide_skills::save(&skill, path).map(|()| skill));
+            match saved {
+                Ok(skill) => {
+                    eprintln!("{}", saved_message(&skill, path));
+                    let omitted = omitted_steps(&records);
+                    if omitted > 0 {
+                        eprintln!("glide: {omitted} steps omitted (declined/denied/errored)");
+                    }
+                    if dry_run {
+                        eprintln!(
+                            "glide: note: this was a dry run, so the saved steps were planned, not performed"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "glide: task finished but the skill was not saved: {}",
+                        glide_safety::sanitize(&e.to_string(), 500)
+                    );
+                    return Ok(3);
+                }
             }
         } else {
             eprintln!("glide: not saving skill (task did not finish)");
         }
     }
     Ok(code)
+}
+
+/// Refuse early, before any model call or input, when the skill file could
+/// not be written: its directory must exist and be writable, and an existing
+/// file is only replaced with `--force`.
+fn check_save_path(path: &std::path::Path, force: bool) -> Result<(), String> {
+    use std::path::Path;
+    let shown = path.display();
+    if path.file_name().is_none() {
+        return Err(format!("--save {shown}: not a file path"));
+    }
+    if path.is_dir() {
+        return Err(format!("--save {shown}: is a directory"));
+    }
+    if path.exists() && !force {
+        return Err(format!(
+            "--save {shown}: file already exists (use --force to overwrite)"
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if p != Path::new("") => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "--save {shown}: directory {} does not exist",
+            parent.display()
+        ));
+    }
+    let probe = parent.join(format!(".glide-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "--save {shown}: cannot write in {}: {e}",
+            parent.display()
+        )),
+    }
+}
+
+/// Steps the run took that did not make it into the skill.
+fn omitted_steps(records: &[glide_engine::StepRecord]) -> usize {
+    use glide_core::Action;
+    records
+        .iter()
+        .filter(|r| {
+            !matches!(r.action, Action::Done { .. })
+                && !((r.decision == glide_engine::DECISION_ALLOWED
+                    || r.decision == glide_engine::DECISION_CONFIRMED)
+                    && r.result == "ok")
+        })
+        .count()
+}
+
+/// The line printed after a skill is saved, naming the steps that hold typed text.
+fn saved_message(skill: &glide_skills::Skill, path: &std::path::Path) -> String {
+    let typed: Vec<String> = skill
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.action, glide_core::Action::Type { .. }))
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    let mut msg = format!(
+        "glide: saved skill {} ({} steps; typed text is saved verbatim — review before sharing)",
+        path.display(),
+        skill.steps.len()
+    );
+    if typed.is_empty() {
+        msg.push_str("\nglide: no type steps");
+    } else {
+        msg.push_str(&format!(
+            "\nglide: {} type step(s): {}",
+            typed.len(),
+            typed.join(", ")
+        ));
+    }
+    msg
 }
 
 /// `glide record`: listen to the user's own mouse and keyboard until
@@ -365,12 +465,7 @@ fn run_record(path: &std::path::Path, name: Option<&str>) -> Result<()> {
     })?;
     let skill = glide_skills::skill_from_events(&name, "recorded with glide record", &events)?;
     glide_skills::save(&skill, path)?;
-    eprintln!(
-        "glide: saved skill `{}` ({} steps) to {}",
-        glide_safety::sanitize(&skill.name, 200),
-        skill.steps.len(),
-        path.display()
-    );
+    eprintln!("{}", saved_message(&skill, path));
     Ok(())
 }
 
@@ -425,6 +520,67 @@ mod tests {
     use super::*;
     use glide_core::Action;
     use glide_engine::StepRecord;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("glide-main-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn check_save_path_accepts_new_file_in_existing_dir() {
+        let d = tmp_dir("ok");
+        assert!(check_save_path(&d.join("a.yaml"), false).is_ok());
+        // The probe is cleaned up.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn check_save_path_refuses_missing_dir_and_dir_target() {
+        let d = tmp_dir("bad");
+        let e = check_save_path(&d.join("nope/a.yaml"), false).unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+        let e = check_save_path(&d, false).unwrap_err();
+        assert!(e.contains("directory"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn check_save_path_refuses_existing_file_without_force() {
+        let d = tmp_dir("exists");
+        let f = d.join("a.yaml");
+        std::fs::write(&f, "x").unwrap();
+        let e = check_save_path(&f, false).unwrap_err();
+        assert!(e.contains("--force"), "{e}");
+        assert!(check_save_path(&f, true).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn omitted_counts_dropped_steps() {
+        let mk = |a: Action, d: &str, r: &str| StepRecord {
+            step: 1,
+            thought: String::new(),
+            action: a,
+            decision: d.into(),
+            result: r.into(),
+            shot: None,
+        };
+        let recs = vec![
+            mk(Action::Wait { ms: 1 }, "allowed", "ok"),
+            mk(Action::Wait { ms: 1 }, "declined by user", "not executed"),
+            mk(Action::Wait { ms: 1 }, "allowed", "error: x"),
+            mk(
+                Action::Done {
+                    summary: "s".into(),
+                },
+                "done",
+                "ok",
+            ),
+        ];
+        assert_eq!(omitted_steps(&recs), 2);
+    }
 
     #[test]
     fn skill_name_defaults_to_file_stem() {

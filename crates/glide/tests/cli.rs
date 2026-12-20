@@ -159,3 +159,14 @@ fn do_help_lists_save() {
         .stdout(predicate::str::contains("--save"))
         .stdout(predicate::str::contains("--name"));
 }
+
+#[test]
+fn do_help_documents_force_and_exit_code() {
+    glide()
+        .args(["do", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--force"))
+        .stdout(predicate::str::contains("verbatim"))
+        .stdout(predicate::str::contains("3"));
+}

@@ -60,11 +60,16 @@ pub enum Command {
         config: Option<std::path::PathBuf>,
         /// Save a successful run as a replayable skill (YAML) at this path.
         /// Edit the file afterwards to turn literals into `{{param}}` placeholders.
+        /// Typed text is saved verbatim — review before sharing. The file is
+        /// owner-only. Exit code 3: the task finished but the skill was not saved.
         #[arg(long, value_name = "PATH")]
         save: Option<std::path::PathBuf>,
         /// Name for the saved skill (default: the file name without extension).
         #[arg(long, requires = "save")]
         name: Option<String>,
+        /// Overwrite the --save file if it already exists.
+        #[arg(long, requires = "save")]
+        force: bool,
     },
     /// Teach a skill by doing the task yourself (X11, Windows, macOS; not Wayland).
     /// Press Ctrl+Alt+End to finish. Everything you type is saved in the file.

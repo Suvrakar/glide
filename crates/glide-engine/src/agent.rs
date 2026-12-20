@@ -33,6 +33,28 @@ impl Default for AgentOptions {
     }
 }
 
+/// `StepRecord::decision` of a step the policy allowed and ran.
+pub const DECISION_ALLOWED: &str = "allowed";
+/// `StepRecord::decision` of a risky step the user confirmed and ran.
+pub const DECISION_CONFIRMED: &str = "confirmed";
+
+fn has_point(a: &Action) -> bool {
+    use glide_core::Target;
+    matches!(
+        a,
+        Action::Click {
+            target: Target::Point(_),
+            ..
+        } | Action::Scroll {
+            target: Some(Target::Point(_)),
+            ..
+        } | Action::Drag {
+            from: Target::Point(_),
+            ..
+        }
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct StepRecord {
     pub step: u32,
@@ -40,7 +62,8 @@ pub struct StepRecord {
     pub action: Action,
     pub decision: String,
     pub result: String,
-    /// The shot (shot space) the decision was made on; only with `keep_shots`.
+    /// The shot (shot space) the decision was made on; only with `keep_shots`
+    /// and only for actions with a point target.
     pub shot: Option<Arc<Frame>>,
 }
 
@@ -212,15 +235,17 @@ impl Agent<'_> {
                 Ok(p) => p,
                 Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
             };
-            let (sw, sh) = (shot.width, shot.height);
-            let kept: Option<Arc<Frame>> = self.options.keep_shots.then(|| Arc::new(shot));
-            let system = system_prompt(sw, sh);
+            let system = system_prompt(shot.width, shot.height);
             let start = history.len().saturating_sub(self.options.history);
             let text = Self::task_text(task, &history[start..]);
             let AgentStep { thought, action } = match self.ask(&system, text, png).await {
                 Ok(s) => s,
                 Err(e) => return Err(self.fail(step, e)),
             };
+
+            // Only point actions need their shot (to cut a skill template).
+            let kept: Option<Arc<Frame>> =
+                (self.options.keep_shots && has_point(&action)).then(|| Arc::new(shot));
 
             if let Action::Done { summary } = &action {
                 let summary = summary.clone();
@@ -240,7 +265,7 @@ impl Agent<'_> {
 
             let risk = self.policy.classify(&thought, &action);
             let (decision, execute) = match &risk {
-                Risk::Safe => ("allowed".to_string(), true),
+                Risk::Safe => (DECISION_ALLOWED.to_string(), true),
                 Risk::Deny(r) => (format!("denied: {r}"), false),
                 Risk::Confirm(r) => {
                     let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
@@ -249,7 +274,7 @@ impl Agent<'_> {
                         .confirmer
                         .confirm(&format!("{r}\n   action: {json}\n   model says: {said}"))
                     {
-                        ("confirmed".to_string(), true)
+                        (DECISION_CONFIRMED.to_string(), true)
                     } else {
                         ("declined by user".to_string(), false)
                     }
