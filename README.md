@@ -93,6 +93,8 @@ glide --dry-run do "open the calculator" --provider anthropic     # Claude
 glide do "open the calculator and compute 12*34" --max-steps 10
 ```
 
+Tip: keep the terminal that runs Glide small or on another workspace/monitor so the AI doesn't see it.
+
 **6. Teach it once, replay it forever.** Save a successful run as a skill, then replay it without any AI calls:
 
 ```bash

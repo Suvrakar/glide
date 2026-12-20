@@ -2,6 +2,7 @@
 
 ## Unreleased
 - Fix: Gemini clicks were offset; Glide now uses Gemini's native 0–1000 coordinates (prompt, element list and history in 0–1000; replies converted to screenshot pixels right after parsing, in `glide do` and skill healing).
+- Fix: the model could see the terminal running Glide and try to answer its `Allow? [y/N]` prompts. The system prompt now tells it to leave Glide's own terminal alone; typing exactly `y`/`yes` (any case, with or without Enter) is denied ("looks like an answer to Glide's own confirmation prompt"); and the third identical action in a row is not executed (the model is told to try something else or reply done). README tip: keep Glide's terminal out of the AI's view.
 
 ## Unreleased (v0.6: Voice + Offline)
 - `glide listen`: push-to-talk (Enter, speak, Enter), transcribed locally with whisper.cpp, always shown, and run as a `glide do` task only after an explicit `y` (`e` edits and asks again; type-ahead is discarded; no `--yes`). Flags: `--voice-model`, `--language`, `--max-seconds`, `--auto-stop`, `--device`, plus every `glide do` model flag. The audit log records the confirmed transcript.

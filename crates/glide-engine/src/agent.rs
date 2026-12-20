@@ -46,6 +46,12 @@ impl Default for AgentOptions {
     }
 }
 
+/// The same proposed action this many times in a row is not executed.
+pub const MAX_REPEATS: usize = 3;
+/// `StepRecord::result` of a refused repeat, fed back to the model.
+pub const REPEAT_FEEDBACK: &str =
+    "You repeated the same action 3 times without progress; try a different approach or reply done.";
+
 /// `StepRecord::decision` of a step the policy allowed and ran.
 pub const DECISION_ALLOWED: &str = "allowed";
 /// `StepRecord::decision` of a risky step the user confirmed and ran.
@@ -322,6 +328,9 @@ impl Agent<'_> {
     pub async fn run(&mut self, task: &str) -> Result<Outcome, EngineError> {
         let mut history: Vec<(StepRecord, Action)> = Vec::new();
         let mut a11y_warned = false;
+        // The last proposed action (as the model wrote it) and how many times
+        // in a row it was proposed.
+        let mut last: Option<(String, usize)> = None;
         for step in 1..=self.options.max_steps {
             if self.cancelled() {
                 return Ok(Outcome::Cancelled);
@@ -378,6 +387,21 @@ impl Agent<'_> {
                 let summary = summary.clone();
                 self.report(StepRecord::new(step, thought, action, "done", "ok"), "safe");
                 return Ok(Outcome::Done(summary));
+            }
+
+            // A stuck model repeating itself: refuse the third identical
+            // proposal in a row and tell it so.
+            let json = serde_json::to_string(&said).unwrap_or_default();
+            let repeats = match &last {
+                Some((prev, n)) if *prev == json => n + 1,
+                _ => 1,
+            };
+            last = Some((json, repeats));
+            if repeats >= MAX_REPEATS {
+                let rec = StepRecord::new(step, thought, action, "not executed", REPEAT_FEEDBACK);
+                history.push((rec.clone(), said));
+                self.report(rec, "repeated action");
+                continue;
             }
 
             // Element targets become points from this step's snapshot, and

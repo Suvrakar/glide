@@ -894,3 +894,42 @@ async fn normalized_element_list_is_in_0_1000() {
     // Save's center (100,65) in the 1280x720 shot is (78,90) in 0-1000.
     assert!(text.contains("\"Save\" at (78,90)"), "{text}");
 }
+
+#[tokio::test]
+async fn third_identical_action_in_a_row_is_not_executed() {
+    let down = r#"{"thought":"next page","action":{"type":"key","combo":"pagedown"}}"#;
+    let model = Scripted::new(&[down, down, down, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    // Two page-downs run, the third is refused, then the click runs.
+    assert_eq!(h.input.performed.len(), 3, "{:?}", h.input.performed);
+    assert_eq!(h.steps.len(), 5);
+    assert_eq!(h.steps[2].step, 3);
+    assert_eq!(h.steps[2].decision, "not executed");
+    assert!(h.steps[2]
+        .result
+        .contains("repeated the same action 3 times"));
+    assert!(matches!(h.input.performed[2], Action::Click { .. }));
+    // The model is told on its next turn.
+    let reqs = model.requests.lock().unwrap();
+    let fourth = first_text(&reqs[3]);
+    assert!(
+        fourth.contains(
+            "You repeated the same action 3 times without progress; try a different approach or reply done."
+        ),
+        "{fourth}"
+    );
+}
+
+#[tokio::test]
+async fn repeated_action_with_another_in_between_runs() {
+    let down = r#"{"thought":"scroll","action":{"type":"key","combo":"pagedown"}}"#;
+    let up = r#"{"thought":"back","action":{"type":"key","combo":"pageup"}}"#;
+    let model = Scripted::new(&[down, down, up, down, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(h.input.performed.len(), 4);
+}

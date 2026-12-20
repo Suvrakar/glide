@@ -114,6 +114,11 @@ impl Policy {
             }
         }
         if let Action::Type { text } = action {
+            // The model may see the terminal running Glide and try to answer
+            // its "Allow? [y/N]" prompt itself.
+            if is_confirmation_answer(text) {
+                return Risk::Deny(SELF_CONFIRM_DENIED.into());
+            }
             if text.contains(['\n', '\r']) {
                 return Risk::Confirm("typed text presses Enter".into());
             }
@@ -141,10 +146,41 @@ impl Policy {
     }
 }
 
+/// Deny reason for typed text that answers Glide's own confirmation prompt.
+pub const SELF_CONFIRM_DENIED: &str = "looks like an answer to Glide's own confirmation prompt";
+
+/// Typed text that is exactly "y" or "yes" (any case, surrounding whitespace
+/// and newlines ignored).
+fn is_confirmation_answer(text: &str) -> bool {
+    let t = text.trim();
+    t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glide_core::{MouseButton, Point, Target};
+
+    #[test]
+    fn typing_a_confirmation_answer_is_denied() {
+        let p = Policy::default();
+        for t in ["y", "yes", "Y", "YES", "y\n", "yes\n", " Yes \r\n", "\ty"] {
+            assert_eq!(
+                p.classify("answer", &Action::Type { text: t.into() }),
+                Risk::Deny(SELF_CONFIRM_DENIED.into()),
+                "{t:?}"
+            );
+        }
+        for t in ["yes please", "yesterday", "you", "n", "hey"] {
+            assert!(
+                !matches!(
+                    p.classify("x", &Action::Type { text: t.into() }),
+                    Risk::Deny(_)
+                ),
+                "{t:?}"
+            );
+        }
+    }
 
     fn click() -> Action {
         Action::Click {
