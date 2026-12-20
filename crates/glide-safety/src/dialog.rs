@@ -15,12 +15,8 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
-/// kdialog renders its text as Qt rich text; neutralize markup.
-fn qt_escape(v: &str) -> String {
-    v.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
+/// Seconds before an unanswered dialog closes (zenity then exits non-zero: deny).
+const TIMEOUT_SECS: &str = "120";
 
 /// Sanitizes the question (single line, max 600 chars) then plans the dialog.
 pub fn plan_confirmation(
@@ -50,16 +46,14 @@ pub fn dialog_command(os: &str, question: &str, have: &dyn Fn(&str) -> bool) -> 
                         s("--default-cancel"),
                         s("--width"),
                         s("480"),
+                        s("--timeout"),
+                        s(TIMEOUT_SECS),
                     ],
                     env: vec![],
                 })
-            } else if have("kdialog") {
-                Some(DialogCmd {
-                    program: s("kdialog"),
-                    args: vec![s("--title"), s(TITLE), s("--yesno"), s(&qt_escape(question))],
-                    env: vec![],
-                })
             } else {
+                // kdialog is deliberately not used: it has no way to make No
+                // the default button, so a stray Enter would approve.
                 None
             }
         }
@@ -134,13 +128,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_prefers_zenity_then_kdialog_else_none() {
+    fn linux_uses_zenity_only_else_none() {
         let z = dialog_command("linux", "ok?", &|p| p == "zenity").unwrap();
         assert_eq!(z.program, "zenity");
         assert!(z.args.contains(&"--question".to_string()));
         assert!(z.args.contains(&"ok?".to_string()));
-        let k = dialog_command("linux", "ok?", &|p| p == "kdialog").unwrap();
-        assert_eq!(k.program, "kdialog");
+        // kdialog cannot default to No, so it is never used.
+        assert!(dialog_command("linux", "ok?", &|p| p == "kdialog").is_none());
         assert!(dialog_command("linux", "ok?", &|_| false).is_none());
     }
 
@@ -174,10 +168,10 @@ mod tests {
     }
 
     #[test]
-    fn kdialog_escapes_rich_text() {
-        let k = dialog_command("linux", "a <b> & c", &|p| p == "kdialog").unwrap();
-        assert!(k.args.contains(&"a &lt;b&gt; &amp; c".to_string()));
-        assert!(!k.args.iter().any(|a| a.contains("<b>")));
+    fn zenity_times_out_after_120s() {
+        let z = dialog_command("linux", "q", &|p| p == "zenity").unwrap();
+        let i = z.args.iter().position(|a| a == "--timeout").unwrap();
+        assert_eq!(z.args[i + 1], "120");
     }
 
     #[test]
