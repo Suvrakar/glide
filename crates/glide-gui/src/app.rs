@@ -556,7 +556,7 @@ impl GlideApp {
         let mut test_row = None;
         let testing = self.testing.is_some();
         ui.strong("AI provider");
-        ui.weak("Keys are saved per provider (owner-only config file) and only ever sent to that provider.");
+        ui.weak("Keys are saved per provider in the owner-only config file; each is only sent to its own provider's API. (GLIDE_API_KEY, and a key for an OpenAI-compatible server at your own base URL, go to the chosen provider's URL.)");
         egui::Grid::new("providers")
             .num_columns(4)
             .spacing([8.0, 6.0])
@@ -650,6 +650,7 @@ impl GlideApp {
         if self.settings.as_ref().is_ok_and(|s| s.env_key) {
             ui.weak("Note: an API key from the environment (GLIDE_API_KEY etc.) overrides the saved key.");
         }
+        form.sync();
         if let Some(k) = test_row {
             match form.test_update(k) {
                 Ok(u) => {

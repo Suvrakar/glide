@@ -67,12 +67,21 @@ fn key_change(k: &KeyInput) -> setup::KeyChange {
 pub fn config_update(u: &SettingsUpdate) -> setup::ConfigUpdate {
     let provider = provider_of(u.provider);
     let base_url = base_url_of(u);
-    let custom = config::KeyPreset::of(provider, base_url.as_deref()).is_none();
+    let endpoint = config::KeyPreset::of(provider, base_url.as_deref());
+    let custom = endpoint.is_none();
+    // The chosen provider's key goes to the slot of the URL it will be sent
+    // to (OpenAI at xAI's URL = the xAI slot); other rows use their own.
     let keys = u
         .keys
         .iter()
-        .filter(|(k, _)| !(custom && *k == u.provider))
-        .filter_map(|(k, input)| key_preset(*k).map(|p| (p, key_change(input))))
+        .filter_map(|(k, input)| {
+            let slot = if *k == u.provider {
+                endpoint
+            } else {
+                key_preset(*k)
+            };
+            slot.map(|p| (p, key_change(input)))
+        })
         .collect();
     setup::ConfigUpdate {
         model: Some(setup::ModelUpdate {
@@ -484,6 +493,31 @@ mod tests {
             s.saved_keys,
             vec![ProviderKind::Gemini, ProviderKind::Openai]
         );
+    }
+
+    #[test]
+    fn a_key_is_saved_in_the_slot_of_the_url_it_goes_to() {
+        let mut u = update(
+            ProviderKind::Openai,
+            Some("https://api.x.ai/v1"),
+            vec![(ProviderKind::Openai, KeyInput::Set("xai-k".into()))],
+        );
+        let c = saved_after("", &u);
+        assert_eq!(c.keys.xai.as_deref(), Some("xai-k"));
+        assert_eq!(c.keys.openai, None, "never the OpenAI slot");
+        u.base_url = Some("https://api.deepseek.com/v1".into());
+        let c = saved_after("", &u);
+        assert_eq!(c.keys, config::KeysConfig::default());
+        assert_eq!(c.model.api_key.as_deref(), Some("xai-k"));
+        let c = saved_after(
+            "",
+            &update(
+                ProviderKind::Gemini,
+                None,
+                vec![(ProviderKind::Openai, KeyInput::Set("sk".into()))],
+            ),
+        );
+        assert_eq!(c.keys.openai.as_deref(), Some("sk"));
     }
 
     #[test]
