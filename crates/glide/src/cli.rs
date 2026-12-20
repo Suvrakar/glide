@@ -95,10 +95,11 @@ pub enum Command {
         /// A skill parameter, NAME=VALUE (repeatable).
         #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
         params: Vec<(String, String)>,
-        /// Never call the model: a step whose target is lost fails.
+        /// Never call the model: a step whose target is lost fails (unless --allow-fallback).
         #[arg(long)]
         no_heal: bool,
-        /// When a target is lost and not healed, click its recorded point.
+        /// Use a lost target's recorded point, but only with --no-heal or when no model
+        /// is available; if healing was tried and failed, the step still fails.
         #[arg(long)]
         allow_fallback: bool,
         /// After a successful run, write healed steps back into the skill file.

@@ -489,9 +489,9 @@ fn saved_message(skill: &glide_skills::Skill, path: &std::path::Path) -> String 
         .map(|(i, _)| (i + 1).to_string())
         .collect();
     let mut msg = format!(
-        "glide: saved skill {} ({} steps; typed text is saved verbatim — review before sharing)",
+        "glide: saved skill {} ({}; typed text is saved verbatim — review before sharing)",
         path.display(),
-        skill.steps.len()
+        steps_label(skill.steps.len())
     );
     if typed.is_empty() {
         msg.push_str("\nglide: no type steps");
@@ -597,6 +597,11 @@ impl glide_capture::Capturer for NoScreen {
             "internal: this skill needs no screen".into(),
         ))
     }
+}
+
+/// "1 step" / "N steps".
+fn steps_label(n: usize) -> String {
+    format!("{n} step{}", if n == 1 { "" } else { "s" })
 }
 
 /// `--param` pairs as a map; a name given twice is an error.
@@ -742,15 +747,21 @@ async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
         eprintln!("glide: audit log {}", a.path().display());
     }
     eprintln!(
-        "glide: running skill {} ({} steps){}",
+        "glide: running skill {} ({}){}",
         glide_safety::sanitize(&skill.name, 100),
-        skill.steps.len(),
+        steps_label(skill.steps.len()),
         if o.dry_run {
             " (dry run: no input sent)"
         } else {
             ""
         }
     );
+
+    if o.dry_run {
+        eprintln!(
+            "glide: dry run: if a model is configured and a step needs healing, screenshots are still sent to the model; risky steps still ask for confirmation"
+        );
+    }
 
     // Backends open last, after every check above. A dry run of a skill
     // with no screen targets opens nothing at all.
@@ -810,7 +821,10 @@ async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
     }
     let code = run_exit_code(&report, cancel.load(Ordering::SeqCst));
     match code {
-        0 => eprintln!("glide: skill finished ({} steps)", report.steps.len()),
+        0 => eprintln!(
+            "glide: skill finished ({})",
+            steps_label(report.steps.len())
+        ),
         130 => eprintln!("glide: cancelled"),
         _ => eprintln!("glide: skill failed"),
     }
@@ -823,10 +837,10 @@ async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
         } else if report.healed_skill.is_none() {
             eprintln!("glide: nothing to update (no step was healed)");
         } else {
-            // Re-read the original file: only healed steps change, and no
-            // bound parameter value is ever written back.
-            let original = glide_skills::load(path)?;
-            let updated = report.apply_heals(&original)?;
+            // Apply onto the unbound template loaded at the start (not a
+            // re-read of the file): only healed steps change, and no bound
+            // parameter value is ever written back.
+            let updated = report.apply_heals(&template)?;
             glide_skills::save(&updated, path)?;
             eprintln!("glide: updated {} with the healed steps", path.display());
         }
