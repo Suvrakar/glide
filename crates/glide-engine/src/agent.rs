@@ -4,7 +4,7 @@ use crate::{
     MAX_PROMPT_ELEMENTS,
 };
 use glide_a11y::{A11yProvider, ElementTree};
-use glide_capture::Capturer;
+use glide_capture::{Capturer, Frame};
 use glide_core::Action;
 use glide_input::InputDriver;
 use glide_models::{Message, ModelError, ModelProvider, ModelRequest, Part};
@@ -21,6 +21,9 @@ pub struct AgentOptions {
     pub history: usize,
     /// Pause before the single retry of a transient model error.
     pub retry_backoff_ms: u64,
+    /// Keep the downscaled shot each step was decided on in its `StepRecord`
+    /// (needed to save a skill; costs memory, so off by default).
+    pub keep_shots: bool,
     /// Most accessibility elements listed in one prompt.
     pub max_elements: usize,
     /// Running in a Wayland session: accessibility positions can't be
@@ -36,10 +39,33 @@ impl Default for AgentOptions {
             max_side: 1280,
             history: 8,
             retry_backoff_ms: 2000,
+            keep_shots: false,
             max_elements: MAX_PROMPT_ELEMENTS,
             wayland_session: false,
         }
     }
+}
+
+/// `StepRecord::decision` of a step the policy allowed and ran.
+pub const DECISION_ALLOWED: &str = "allowed";
+/// `StepRecord::decision` of a risky step the user confirmed and ran.
+pub const DECISION_CONFIRMED: &str = "confirmed";
+
+fn has_point(a: &Action) -> bool {
+    use glide_core::Target;
+    matches!(
+        a,
+        Action::Click {
+            target: Target::Point(_),
+            ..
+        } | Action::Scroll {
+            target: Some(Target::Point(_)),
+            ..
+        } | Action::Drag {
+            from: Target::Point(_),
+            ..
+        }
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +75,13 @@ pub struct StepRecord {
     pub action: Action,
     pub decision: String,
     pub result: String,
+    /// The shot (shot space) the decision was made on; only with `keep_shots`
+    /// and only for actions with a point target.
+    pub shot: Option<Arc<Frame>>,
+    /// The action with element targets resolved to points in the shot's
+    /// pixels (what a skill saves); set when the action has targets and they
+    /// were resolved.
+    pub shot_action: Option<Action>,
     /// The action with targets resolved to input coordinates, if it has targets
     /// and they were resolved.
     pub resolved: Option<Action>,
@@ -67,6 +100,8 @@ impl StepRecord {
             result: result.to_string(),
             resolved: None,
             targets: Vec::new(),
+            shot: None,
+            shot_action: None,
         }
     }
 }
@@ -335,10 +370,14 @@ impl Agent<'_> {
                         continue;
                     }
                 };
+            // Only point actions need their shot (to cut a skill template);
+            // an element target counts by the point it resolved to.
+            let kept: Option<Arc<Frame>> =
+                (self.options.keep_shots && has_point(&resolved)).then(|| Arc::new(shot));
             let note = target_note(&touched);
             let risk = self.policy.classify(&format!("{thought}{note}"), &resolved);
             let (decision, execute) = match &risk {
-                Risk::Safe => ("allowed".to_string(), true),
+                Risk::Safe => (DECISION_ALLOWED.to_string(), true),
                 Risk::Deny(r) => (format!("denied: {r}"), false),
                 Risk::Confirm(r) => {
                     let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
@@ -347,7 +386,7 @@ impl Agent<'_> {
                     if self.confirmer.confirm(&format!(
                         "{r}\n   action: {json}{target}\n   model says: {said}"
                     )) {
-                        ("confirmed".to_string(), true)
+                        (DECISION_CONFIRMED.to_string(), true)
                     } else {
                         ("declined by user".to_string(), false)
                     }
@@ -402,6 +441,8 @@ impl Agent<'_> {
                 result,
                 resolved: has_target.then_some(mapped),
                 targets: audit_targets(&touched),
+                shot: kept,
+                shot_action: has_target.then_some(resolved),
             };
             history.push(rec.clone());
             self.report(rec, &risk_label);

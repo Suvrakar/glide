@@ -83,7 +83,7 @@ pub fn setup_a11y(answers: Vec<bool>, tree: ElementTree) -> Rig {
     )
 }
 
-fn setup_full<C>(
+pub fn setup_full<C>(
     answers: Vec<bool>,
     max_actions: u32,
     capturer: C,

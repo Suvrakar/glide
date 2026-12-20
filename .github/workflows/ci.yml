@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev \
-            libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
+            libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev libxi-dev libxtst-dev clang
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -40,5 +40,5 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev \
-            libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
+            libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev libxi-dev libxtst-dev clang
       - run: cargo +1.94.1 check --workspace --locked

@@ -62,6 +62,42 @@ pub fn detect() -> BackendKind {
     }
 }
 
+/// Message `glide record` exits with when recording can't work here: the
+/// global input hooks it needs exist on X11, Windows and macOS only.
+pub const RECORD_UNSUPPORTED: &str =
+    "recording needs X11, Windows or macOS; use `glide do --save` on Wayland";
+/// `glide --dry-run record` is refused: there is nothing to dry-run.
+pub const RECORD_NO_DRY_RUN: &str = "record performs no input; drop --dry-run";
+/// Printed when recording is forced on a Wayland session with GLIDE_BACKEND=x11.
+pub const RECORD_XWAYLAND_WARNING: &str =
+    "glide: warning: GLIDE_BACKEND=x11 on a Wayland session: \
+     only X11 (XWayland) apps are seen; input to native Wayland apps won't be captured";
+
+/// Pure check, made before any listener or capture starts. `wayland_display`
+/// is whether `WAYLAND_DISPLAY` is set (Linux only); `override_env` is
+/// `GLIDE_BACKEND`. `Err(message)`: refuse. `Ok(Some(warning))`: go ahead,
+/// but print the warning.
+pub fn record_gate(
+    dry_run: bool,
+    kind: BackendKind,
+    wayland_display: bool,
+    override_env: Option<&str>,
+) -> Result<Option<&'static str>, &'static str> {
+    if dry_run {
+        return Err(RECORD_NO_DRY_RUN);
+    }
+    if kind == BackendKind::Portal {
+        return Err(RECORD_UNSUPPORTED);
+    }
+    if wayland_display {
+        return match override_env {
+            Some("x11") => Ok(Some(RECORD_XWAYLAND_WARNING)),
+            _ => Err(RECORD_UNSUPPORTED),
+        };
+    }
+    Ok(None)
+}
+
 /// What a portal session is opened for.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +291,40 @@ mod tests {
         let p = portal_plan(PortalUse::Control, true, None);
         assert_eq!((p.token_file, p.delete_token), (None, false));
         assert!(p.banner.contains("not remembered"), "{}", p.banner);
+    }
+
+    #[test]
+    fn record_gate_refuses_wayland_and_dry_run() {
+        assert_eq!(
+            record_gate(false, Portal, true, None),
+            Err("recording needs X11, Windows or macOS; use `glide do --save` on Wayland")
+        );
+        // GLIDE_BACKEND=portal on X11 is still the portal.
+        assert_eq!(
+            record_gate(false, Portal, false, Some("portal")),
+            Err(RECORD_UNSUPPORTED)
+        );
+        // WAYLAND_DISPLAY set but XDG_SESSION_TYPE missing: still refused.
+        assert_eq!(
+            record_gate(false, Native, true, None),
+            Err(RECORD_UNSUPPORTED)
+        );
+        assert_eq!(
+            record_gate(false, Native, true, Some("native")),
+            Err(RECORD_UNSUPPORTED)
+        );
+        // Forced X11 on Wayland: allowed with a warning.
+        assert_eq!(
+            record_gate(false, Native, true, Some("x11")),
+            Ok(Some(RECORD_XWAYLAND_WARNING))
+        );
+        assert_eq!(record_gate(false, Native, false, None), Ok(None));
+        for kind in [Native, Portal] {
+            assert_eq!(
+                record_gate(true, kind, false, None),
+                Err("record performs no input; drop --dry-run")
+            );
+        }
     }
 
     #[test]

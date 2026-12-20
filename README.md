@@ -28,7 +28,7 @@ AI "computer-use" agents are powerful, but the current options are **closed, tie
 every click is another model call. Glide aims to fix that:
 
 - 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. ✅ (main branch)
-- 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
+- 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. ✅ implemented (main branch); real-hardware verification pending
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (AT-SPI on Linux, UI Automation on Windows), so the model can target actual UI elements and Glide checks what a click lands on, with screenshots as the fallback. 🚧 implemented, unverified on real desktops (element targeting off on Wayland; macOS not yet)
 - 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. ✅ (main branch), real-client verification pending
 - 🛡️ **Safety guardrails:** Glide asks you (in the terminal for `glide do`, in a desktop dialog for `glide mcp`) before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
@@ -43,7 +43,7 @@ every click is another model call. Glide aims to fix that:
 |---|---|---|---|
 | Open source | ✅ MIT / Apache-2.0 | ❌ | ✅ |
 | Bring any model, incl. local Ollama | ✅ | ❌ single vendor | varies |
-| Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
+| Record once, replay without the model | ✅ (main branch), verification pending | ❌ | rare |
 | Accessibility-tree element targeting | 🚧 implemented (Linux X11, Windows), unverified on real desktops | varies | rare |
 | MCP server | ✅ (main branch), real-client verification pending | ❌ | some |
 | Native binary, no Electron | ✅ | varies | varies |
@@ -78,7 +78,7 @@ Requires **Rust 1.94.1+**.
 **Linux build dependencies (Debian/Ubuntu):**
 
 ```bash
-sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
+sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev libxi-dev libxtst-dev clang
 ```
 
 ```bash
@@ -112,7 +112,7 @@ glide scroll -- -5                         # scroll up
 glide --dry-run key cmd+shift+4            # print the action as JSON instead of running it
 ```
 
-Every command is a typed `Action` with a stable JSON form. The AI agent loop (`glide do`) uses the same format, and recorded skills will too.
+Every command is a typed `Action` with a stable JSON form. The AI agent loop (`glide do`) uses the same format, and so do skills.
 
 ## Let the AI drive (`glide do`)
 
@@ -179,9 +179,53 @@ Each step, `glide do` reads the interactive elements of the focused window (butt
 
 Element names come from the apps, so Glide treats them like screen text: they're cleaned, shortened and marked as data, never instructions.
 
+## Skills: teach once, replay forever
+
+A skill is a task saved as a small YAML file. Replaying it sends no screenshots to a model and makes no model calls; the model is only asked when a step's target can't be found on screen.
+
+**Teach it** in one of two ways:
+
+```bash
+# 1. Let the AI do it once and save the run (works everywhere, including Wayland)
+glide do "open a new note and type Shopping list" --save note.yaml
+
+# 2. Do it yourself while Glide watches (X11, Windows, macOS; not Wayland).
+#    Press Ctrl+Alt+End to finish (on a Mac keyboard: Ctrl+Option+fn+Right).
+glide record note.yaml
+```
+
+Then open the file and turn literals into parameters, e.g. replace `text: "Shopping list"` with `text: "{{title}}"` and declare `title` under `params:` (with an optional `default`).
+
+**Run it:**
+
+```bash
+glide run note.yaml --param title="Groceries"
+glide --dry-run run skills/examples/new-text-note.yaml   # print the planned actions, send no input
+```
+
+Each click/scroll/drag step stores a small grayscale crop of its target. On replay Glide finds that crop on the current screen, so the step still works when a window moved. If the target is gone or ambiguous:
+
+- by default the model **heals** the step (same provider options as `glide do`: `--provider`, `--model`, `--base-url`, `--config`). Every healed step is printed; nothing changes silently. If no model can be set up, healing is off and Glide says so;
+- `--no-heal` never calls a model: a step whose target is lost fails;
+- `--allow-fallback` uses the recorded point for a lost target, but only with `--no-heal` or when no model is available (use with care: the screen may have changed). Without it, `--no-heal` fails lost targets. If healing was tried and failed, the step fails even with `--allow-fallback`. A fallback point outside the screen fails the step;
+- `--update` writes the healed targets back into the file, only after the whole run succeeded. Your `{{params}}` stay as they are; the values you passed are never written back.
+- `--dry-run` sends no input, but if a model is configured and a step needs healing, screenshots are still sent to the model, and risky steps still ask for confirmation.
+
+Exit codes: 0 when every step succeeded, 1 on failure, 130 when cancelled with Ctrl+C.
+
+Examples you can try are in [`skills/examples`](skills/examples) (key, type and wait steps only, so they work on any screen). Claude Code, Codex and Cursor can run skills too, through the MCP `run_skill` tool.
+
+Safety:
+- A skill file is **untrusted input**, like a model's reply: every step goes through the same checks, risky steps still ask you, and there is no flag to skip confirmations. Only run skills you have read.
+- Recordings and saved runs keep **typed text verbatim**. Don't type passwords while teaching, and review a file before sharing it. Saved skill files are owner-only.
+- Where the accessibility tree is available, every replayed click/scroll/drag is also checked against the element under it, like `glide do` and MCP clicks (this only ever adds confirmations; `--no-a11y` turns it off). Skills store points only: when `glide do --save` clicked an element by name, the skill keeps the point it resolved to.
+- Every replayed step is written to the audit log, tagged `[skill]` (`[mcp] skill step` when run through MCP `run_skill`).
+
+Status: ✅ implemented (main branch); real-hardware verification pending.
+
 ## Use Glide from Claude Code, Codex or Cursor (MCP)
 
-`glide mcp` runs an MCP server on stdio that exposes `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `wait` and `a11y_tree` (the focused window's controls with their centers in screenshot pixels, where the accessibility tree is available; on Wayland it warns that positions may be inaccurate; `--no-a11y` turns it off).
+`glide mcp` runs an MCP server on stdio that exposes `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `wait`, `run_skill` and `a11y_tree` (the focused window's controls with their centers in screenshot pixels, where the accessibility tree is available; on Wayland it warns that positions may be inaccurate; `--no-a11y` turns it off).
 
 Claude Code:
 
@@ -214,6 +258,7 @@ Safety:
 - Every action is written to the audit log (path printed on stderr at start; Glide warns if it can't create one).
 - `glide --dry-run mcp` records inputs without performing them (screenshots are still real; on Wayland this shows a screen-share prompt). Confirmation dialogs are still shown in a dry run.
 - `--max-side` sets the default screenshot size when the client doesn't choose one.
+- `run_skill` only reads skill files (`.yaml`/`.yml`) inside the glide skills directory (`~/.config/glide/skills` on Linux) or the directory `glide mcp` was started in; `..` and symlinks that lead outside are refused. Over MCP there is no healing (the client is already a model): a step whose target isn't found fails. Each step counts toward `--max-actions` and gets the same dialogs, element-under-point check, decline lockout and audit log as a single tool call. Path confinement is defense-in-depth, not a sandbox: if the server's working directory is `$HOME`, every `.yaml` file in your home directory is readable as a skill. Skill steps run over MCP are audited as `[mcp] skill step: ...`, and their dialogs read "skill step (from skill file)" rather than "requested by MCP client".
 
 ## Roadmap
 
@@ -222,7 +267,7 @@ Safety:
 | v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
 | v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 agent loop done; native Wayland implemented, verification pending |
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | ✅ implemented (main branch); verification on real clients pending |
-| v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
+| v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | ✅ implemented (main branch); real-hardware verification pending |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 a11y targeting implemented for Linux X11/Windows, unverified on real desktops; Wayland, macOS and overlay UI pending |
 | v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |
 | v1.0 | 📦 Installers, docs site, community skill library | 🚧 release workflow, installers and docs site in place (no binaries until the next tagged release); skill library planned |

@@ -49,4 +49,4 @@ glide scroll -- -5                         # scroll up
 glide --dry-run key cmd+shift+4            # print the action as JSON instead of running it
 ```
 
-Every command is a typed `Action` with a stable JSON form, shared by `glide do`, `glide mcp` and (later) recorded skills.
+Every command is a typed `Action` with a stable JSON form, shared by `glide do`, `glide mcp` and recorded skills.

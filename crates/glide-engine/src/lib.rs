@@ -4,7 +4,9 @@ mod coords;
 mod grounding;
 mod protocol;
 
-pub use agent::{Agent, AgentOptions, EngineError, Outcome, StepRecord};
+pub use agent::{
+    Agent, AgentOptions, EngineError, Outcome, StepRecord, DECISION_ALLOWED, DECISION_CONFIRMED,
+};
 pub use coords::{map_action, ShotMap};
 pub use grounding::{
     audit_targets, confirm_target_line, describe, element_lines, element_names,

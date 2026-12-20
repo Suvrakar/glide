@@ -17,6 +17,9 @@ async fn main() -> Result<()> {
         base_url,
         max_steps,
         config,
+        save,
+        name,
+        force,
         no_a11y,
     } = &cli.command
     {
@@ -28,6 +31,8 @@ async fn main() -> Result<()> {
             base_url.clone(),
             *max_steps,
             config.as_deref(),
+            save.as_deref().map(|p| (p, name.as_deref())),
+            *force,
             *no_a11y,
         )
         .await
@@ -42,6 +47,55 @@ async fn main() -> Result<()> {
             }
         };
         std::process::exit(code);
+    }
+
+    if let Command::Run {
+        path,
+        params,
+        no_heal,
+        allow_fallback,
+        update,
+        provider,
+        model,
+        base_url,
+        config,
+        no_a11y,
+    } = &cli.command
+    {
+        let opts = RunOpts {
+            dry_run: cli.dry_run,
+            params,
+            no_heal: *no_heal,
+            allow_fallback: *allow_fallback,
+            update: *update,
+            provider: *provider,
+            model: model.clone(),
+            base_url: base_url.clone(),
+            config: config.as_deref(),
+            no_a11y: *no_a11y,
+        };
+        let code = match run_skill(path, opts).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Command::Record { path, name, force } = &cli.command {
+        if let Err(e) = run_record(cli.dry_run, path, name.as_deref(), *force) {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     if let Command::Mcp {
@@ -169,7 +223,10 @@ async fn run_mcp(
     )
     .context("starting desktop worker")?;
     eprintln!("glide: MCP server on stdio (max {max_actions} actions)");
-    let mut server = GlideServer::new(worker);
+    let mut server = GlideServer::new(worker).with_skill_roots(skill_roots(
+        config::dirs().map(|d| d.config_dir().join("skills")),
+        std::env::current_dir().ok(),
+    ));
     if let Some(n) = max_side {
         server = server.with_default_max_side(n);
     }
@@ -185,6 +242,8 @@ async fn run_do(
     base_url: Option<String>,
     max_steps: Option<u32>,
     config_path: Option<&std::path::Path>,
+    save: Option<(&std::path::Path, Option<&str>)>,
+    force: bool,
     no_a11y: bool,
 ) -> Result<i32> {
     use glide_capture::Capturer;
@@ -194,6 +253,18 @@ async fn run_do(
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    let skill_name = save.map(|(path, name)| skill_name(path, name));
+    if let Some(n) = &skill_name {
+        if n.trim().is_empty() || n.chars().count() > glide_skills::MAX_NAME_CHARS {
+            bail!(
+                "skill name must be 1-{} characters (use --name)",
+                glide_skills::MAX_NAME_CHARS
+            );
+        }
+    }
+    if let Some((path, _)) = save {
+        check_save_path(path, force).map_err(anyhow::Error::msg)?;
+    }
     let mut cfg = config::load(config_path)?;
     if let Some(p) = provider {
         cfg.model.provider = p;
@@ -273,7 +344,14 @@ async fn run_do(
         None => &mut dry_input,
     };
     let mut confirmer = TerminalConfirmer;
-    let mut on_step = |r: &StepRecord| eprintln!("{}", step_line(r));
+    let mut records: Vec<StepRecord> = Vec::new();
+    let keep = save.is_some();
+    let mut on_step = |r: &StepRecord| {
+        eprintln!("{}", step_line(r));
+        if keep {
+            records.push(r.clone());
+        }
+    };
     let mut agent = Agent {
         capturer: capturer.as_ref(),
         input,
@@ -284,15 +362,17 @@ async fn run_do(
         cancel,
         options: AgentOptions {
             max_steps: effective_max_steps(dry_run, max_steps, cfg.safety.max_steps),
+            keep_shots: keep,
             wayland_session: is_wayland_session(),
             ..AgentOptions::default()
         },
         on_step: &mut on_step,
         a11y: a11y.as_deref(),
     };
-    Ok(match agent.run(task).await? {
+    let outcome = agent.run(task).await?;
+    let code = match &outcome {
         Outcome::Done(summary) => {
-            println!("{}", glide_safety::sanitize(&summary, 2000));
+            println!("{}", glide_safety::sanitize(summary, 2000));
             0
         }
         Outcome::MaxSteps => {
@@ -303,7 +383,480 @@ async fn run_do(
             eprintln!("glide: cancelled");
             130
         }
-    })
+    };
+    if let (Some((path, _)), Some(name)) = (save, skill_name) {
+        if matches!(outcome, Outcome::Done(_)) {
+            let saved = glide_skills::skill_from_trace(&name, task, &records)
+                .and_then(|skill| glide_skills::save(&skill, path).map(|()| skill));
+            match saved {
+                Ok(skill) => {
+                    eprintln!("{}", saved_message(&skill, path));
+                    let omitted = omitted_steps(&records);
+                    if omitted > 0 {
+                        eprintln!("glide: {omitted} steps omitted (declined/denied/errored)");
+                    }
+                    if dry_run {
+                        eprintln!(
+                            "glide: note: this was a dry run, so the saved steps were planned, not performed"
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "glide: task finished but the skill was not saved: {}",
+                        glide_safety::sanitize(&e.to_string(), 500)
+                    );
+                    return Ok(3);
+                }
+            }
+        } else {
+            eprintln!("glide: not saving skill (task did not finish)");
+        }
+    }
+    Ok(code)
+}
+
+/// Refuse early, before any model call or input, when the skill file could
+/// not be written: its directory must exist and be writable, and an existing
+/// file is only replaced with `--force`.
+fn check_save_path(path: &std::path::Path, force: bool) -> Result<(), String> {
+    check_output_path("--save", path, force)
+}
+
+/// [`check_save_path`] with the label errors start with (`--save`, `record`).
+fn check_output_path(label: &str, path: &std::path::Path, force: bool) -> Result<(), String> {
+    use std::path::Path;
+    let shown = path.display();
+    if path.file_name().is_none() {
+        return Err(format!("{label} {shown}: not a file path"));
+    }
+    if path.is_dir() {
+        return Err(format!("{label} {shown}: is a directory"));
+    }
+    if path.exists() && !force {
+        return Err(format!(
+            "{label} {shown}: file already exists (use --force to overwrite)"
+        ));
+    }
+    let parent = match path.parent() {
+        Some(p) if p != Path::new("") => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "{label} {shown}: directory {} does not exist",
+            parent.display()
+        ));
+    }
+    let probe = parent.join(format!(".glide-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "{label} {shown}: cannot write in {}: {e}",
+            parent.display()
+        )),
+    }
+}
+
+/// Steps the run took that did not make it into the skill.
+fn omitted_steps(records: &[glide_engine::StepRecord]) -> usize {
+    use glide_core::Action;
+    records
+        .iter()
+        .filter(|r| {
+            !matches!(r.action, Action::Done { .. })
+                && !((r.decision == glide_engine::DECISION_ALLOWED
+                    || r.decision == glide_engine::DECISION_CONFIRMED)
+                    && r.result == "ok")
+        })
+        .count()
+}
+
+/// The line printed after a skill is saved, naming the steps that hold typed text.
+fn saved_message(skill: &glide_skills::Skill, path: &std::path::Path) -> String {
+    let typed: Vec<String> = skill
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.action, glide_core::Action::Type { .. }))
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    let mut msg = format!(
+        "glide: saved skill {} ({}; typed text is saved verbatim — review before sharing)",
+        path.display(),
+        steps_label(skill.steps.len())
+    );
+    if typed.is_empty() {
+        msg.push_str("\nglide: no type steps");
+    } else {
+        msg.push_str(&format!(
+            "\nglide: {} type step(s): {}",
+            typed.len(),
+            typed.join(", ")
+        ));
+    }
+    msg
+}
+
+/// `glide record`: listen to the user's own mouse and keyboard until
+/// Ctrl+Alt+End, then save the demonstration as a skill. Sends no input, so
+/// `--dry-run` is refused (see `backend::record_gate`).
+fn run_record(
+    dry_run: bool,
+    path: &std::path::Path,
+    name: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    let kind = backend::detect();
+    // All checks are made before any listener or capture starts.
+    let wayland_display = cfg!(target_os = "linux")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let over = std::env::var("GLIDE_BACKEND").ok();
+    match backend::record_gate(dry_run, kind, wayland_display, over.as_deref()) {
+        Err(msg) => {
+            eprintln!("glide: {msg}");
+            std::process::exit(2);
+        }
+        Ok(Some(warning)) => eprintln!("{warning}"),
+        Ok(None) => {}
+    }
+    let name = skill_name(path, name);
+    if name.trim().is_empty() || name.chars().count() > glide_skills::MAX_NAME_CHARS {
+        bail!(
+            "skill name must be 1-{} characters (use --name)",
+            glide_skills::MAX_NAME_CHARS
+        );
+    }
+    check_output_path("record", path, force).map_err(anyhow::Error::msg)?;
+    let capturer = backend::open_capturer(kind)?;
+    eprintln!("glide: WARNING: everything you type is saved in the skill file; don't type secrets");
+    let stop = if cfg!(target_os = "macos") {
+        "Ctrl+Option+fn+Right (Ctrl+Alt+End)"
+    } else {
+        "Ctrl+Alt+End"
+    };
+    eprintln!("glide: recording — do the task now, then press {stop} to finish");
+    let events = glide_skills::record::listen::record(capturer.as_ref(), |ev| {
+        eprintln!("  {}", record_line(ev));
+    })?;
+    let skill = glide_skills::skill_from_events(&name, "recorded with glide record", &events)?;
+    glide_skills::save(&skill, path)?;
+    eprintln!("{}", saved_message(&skill, path));
+    Ok(())
+}
+
+/// Progress line for one recorded event. Typed characters are not echoed.
+fn record_line(ev: &glide_skills::RawEvent) -> String {
+    use glide_skills::RawEvent;
+    match ev {
+        RawEvent::Click { x, y, button } => format!("click {button:?} at ({x}, {y})"),
+        RawEvent::KeyDown(k) => format!("key {}", k.name()),
+        RawEvent::KeyUp(k) => format!("key up {}", k.name()),
+        RawEvent::Text(_) => "typed a character".into(),
+        RawEvent::Scroll { dx, dy, x, y } => format!("scroll ({dx}, {dy}) at ({x}, {y})"),
+        RawEvent::Unsupported(why) => format!("refused: {why}"),
+    }
+}
+
+/// Where the MCP `run_skill` tool may read skills: the glide skills
+/// directory, then the working directory (never the filesystem root).
+fn skill_roots(
+    skills_dir: Option<std::path::PathBuf>,
+    cwd: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let cwd = cwd.filter(|c| c.parent().is_some());
+    skills_dir.into_iter().chain(cwd).collect()
+}
+
+struct RunOpts<'a> {
+    dry_run: bool,
+    params: &'a [(String, String)],
+    no_heal: bool,
+    allow_fallback: bool,
+    update: bool,
+    provider: Option<config::Provider>,
+    model: Option<String>,
+    base_url: Option<String>,
+    config: Option<&'a std::path::Path>,
+    no_a11y: bool,
+}
+
+/// A capturer for runs whose steps never need the screen: it opens nothing.
+struct NoScreen;
+
+impl glide_capture::Capturer for NoScreen {
+    fn capture_primary(&self) -> Result<glide_capture::Screen, glide_capture::CaptureError> {
+        Err(glide_capture::CaptureError::Backend(
+            "internal: this skill needs no screen".into(),
+        ))
+    }
+}
+
+/// "1 step" / "N steps".
+fn steps_label(n: usize) -> String {
+    format!("{n} step{}", if n == 1 { "" } else { "s" })
+}
+
+/// `--param` pairs as a map; a name given twice is an error.
+fn param_map(
+    params: &[(String, String)],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in params {
+        if out.insert(k.clone(), v.clone()).is_some() {
+            return Err(format!("--param {k} given more than once"));
+        }
+    }
+    Ok(out)
+}
+
+/// One progress line per replayed step; the intent is untrusted.
+fn replay_line(n: usize, step: &glide_skills::Step, outcome: &glide_skills::StepOutcome) -> String {
+    use glide_skills::StepOutcome;
+    let what = match outcome {
+        StepOutcome::Executed => "ok".to_string(),
+        StepOutcome::Healed { from, to } => format!(
+            "ok, healed: target moved from ({}, {}) to ({}, {})",
+            from[0], from[1], to[0], to[1]
+        ),
+        StepOutcome::Skipped(why) => format!("skipped: {}", glide_safety::sanitize(why, 300)),
+        StepOutcome::Failed(why) => format!("FAILED: {}", glide_safety::sanitize(why, 300)),
+    };
+    format!(
+        "[{n}] {}\n    -> {what}",
+        glide_safety::sanitize(&step.intent, 300)
+    )
+}
+
+/// Exit code of `glide run`: 0 if every step succeeded, 130 if cancelled, else 1.
+fn run_exit_code(report: &glide_skills::ReplayReport, cancelled: bool) -> i32 {
+    let skipped = report
+        .steps
+        .iter()
+        .any(|(_, _, o, _)| matches!(o, glide_skills::StepOutcome::Skipped(_)));
+    if report.succeeded() && !cancelled {
+        0
+    } else if cancelled || skipped {
+        130
+    } else {
+        1
+    }
+}
+
+/// `glide run`: replay a skill file.
+async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
+    use glide_capture::Capturer;
+    use glide_input::{InputDriver, RecordingDriver};
+    use glide_safety::{AuditLog, Policy, TerminalConfirmer};
+    use glide_skills::{ReplayOptions, Replayer, Step, StepOutcome};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    if o.update && o.dry_run {
+        bail!("--update can't be used with --dry-run (nothing was really performed)");
+    }
+    let template = glide_skills::load(path)?;
+    let args = param_map(o.params).map_err(anyhow::Error::msg)?;
+    let skill = template.bind(&args)?;
+    let needs_screen = skill
+        .steps
+        .iter()
+        .any(|s| glide_skills::needs_screen(&s.action));
+
+    let mut cfg = config::load(o.config)?;
+    if let Some(p) = o.provider {
+        cfg.model.provider = p;
+    }
+    if o.model.is_some() {
+        cfg.model.model = o.model;
+    }
+    if o.base_url.is_some() {
+        cfg.model.base_url = o.base_url;
+    }
+    // The model is only needed to heal a step with a screen target.
+    let model = if o.no_heal || !needs_screen {
+        None
+    } else {
+        let built = config::resolve(&cfg.model).and_then(|r| {
+            if config::key_withheld(&cfg.model, &r) {
+                eprintln!("glide: not sending API key to non-local plain-http endpoint");
+            }
+            let p = config::build_provider(&r)?;
+            Ok((r, p))
+        });
+        match built {
+            Ok((r, p)) => {
+                eprintln!(
+                    "glide: healing with {:?} / {} if a target is lost",
+                    r.provider, r.model
+                );
+                Some(p)
+            }
+            Err(e) => {
+                eprintln!(
+                    "glide: note: healing is off (no model: {})",
+                    glide_safety::sanitize(&format!("{e:#}"), 300)
+                );
+                None
+            }
+        }
+    };
+    if o.update && model.is_none() && needs_screen {
+        eprintln!(
+            "glide: note: without a model nothing can be healed, so --update will change nothing"
+        );
+    }
+
+    let mut policy = Policy::default();
+    if let Some(words) = cfg.safety.confirm_words.clone() {
+        policy.confirm_words = words;
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+        eprintln!("\nglide: stopping after the current step (Ctrl+C again to quit now)");
+    })?;
+
+    let mut audit = match config::dirs() {
+        Some(d) => match AuditLog::create(&d.data_dir().join("audit")) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                eprintln!("glide: WARNING: no audit log ({e}); steps will not be recorded");
+                None
+            }
+        },
+        None => {
+            eprintln!(
+                "glide: WARNING: no audit log (no home directory); steps will not be recorded"
+            );
+            None
+        }
+    };
+    if let Some(a) = &audit {
+        eprintln!("glide: audit log {}", a.path().display());
+    }
+    eprintln!(
+        "glide: running skill {} ({}){}",
+        glide_safety::sanitize(&skill.name, 100),
+        steps_label(skill.steps.len()),
+        if o.dry_run {
+            " (dry run: no input sent)"
+        } else {
+            ""
+        }
+    );
+
+    if o.dry_run {
+        eprintln!(
+            "glide: dry run: if a model is configured and a step needs healing, screenshots are still sent to the model; risky steps still ask for confirmation"
+        );
+    }
+
+    // Backends open last, after every check above. A dry run of a skill
+    // with no screen targets opens nothing at all.
+    let (capturer, mut real_input): (Box<dyn Capturer>, Option<Box<dyn InputDriver>>) = if o.dry_run
+    {
+        let c: Box<dyn Capturer> = if needs_screen {
+            backend::open_capturer(backend::detect())?
+        } else {
+            Box::new(NoScreen)
+        };
+        (c, None)
+    } else {
+        let (c, i) =
+            backend::open_backend(backend::detect(), cfg.safety.remember_portal_permission)?;
+        (c, Some(i))
+    };
+    // Only steps with points are checked against the element under them.
+    let a11y = if needs_screen {
+        open_a11y(o.no_a11y)
+    } else {
+        None
+    };
+    let mut dry_input = RecordingDriver::new();
+    let input: &mut dyn InputDriver = match real_input.as_mut() {
+        Some(i) => i.as_mut(),
+        None => &mut dry_input,
+    };
+    let mut confirmer = TerminalConfirmer;
+    let mut on_step = |n: usize, step: &Step, outcome: &StepOutcome| {
+        eprintln!("{}", replay_line(n, step, outcome));
+    };
+    let result = Replayer {
+        capturer: capturer.as_ref(),
+        input,
+        model: model.as_deref(),
+        policy: &policy,
+        confirmer: &mut confirmer,
+        audit: audit.as_mut(),
+        cancel: cancel.clone(),
+        options: ReplayOptions {
+            heal: model.is_some(),
+            allow_fallback: o.allow_fallback,
+            wayland_session: is_wayland_session(),
+            ..ReplayOptions::default()
+        },
+        on_step: &mut on_step,
+        a11y: a11y.as_deref(),
+    }
+    .run(&skill)
+    .await;
+    let report = result?;
+
+    if o.dry_run {
+        for a in &dry_input.performed {
+            println!("{}", serde_json::to_string(a)?);
+        }
+    }
+    let code = run_exit_code(&report, cancel.load(Ordering::SeqCst));
+    match code {
+        0 => eprintln!(
+            "glide: skill finished ({})",
+            steps_label(report.steps.len())
+        ),
+        130 => eprintln!("glide: cancelled"),
+        _ => eprintln!("glide: skill failed"),
+    }
+    if o.update {
+        if code != 0 {
+            eprintln!(
+                "glide: not updating {} (the run did not succeed)",
+                path.display()
+            );
+        } else if report.healed_skill.is_none() {
+            eprintln!("glide: nothing to update (no step was healed)");
+        } else {
+            // Apply onto the unbound template loaded at the start (not a
+            // re-read of the file): only healed steps change, and no bound
+            // parameter value is ever written back.
+            let updated = report.apply_heals(&template)?;
+            glide_skills::save(&updated, path)?;
+            eprintln!("glide: updated {} with the healed steps", path.display());
+        }
+    }
+    Ok(code)
+}
+
+/// The skill's name: `--name`, else the save path's file name without extension.
+fn skill_name(path: &std::path::Path, name: Option<&str>) -> String {
+    match name {
+        Some(n) => n.to_string(),
+        None => path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 /// Whether this is a Wayland session (accessibility positions untrusted).
@@ -362,6 +915,156 @@ mod tests {
     use glide_core::Action;
     use glide_engine::StepRecord;
 
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("glide-main-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn check_save_path_accepts_new_file_in_existing_dir() {
+        let d = tmp_dir("ok");
+        assert!(check_save_path(&d.join("a.yaml"), false).is_ok());
+        // The probe is cleaned up.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn check_save_path_refuses_missing_dir_and_dir_target() {
+        let d = tmp_dir("bad");
+        let e = check_save_path(&d.join("nope/a.yaml"), false).unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+        let e = check_save_path(&d, false).unwrap_err();
+        assert!(e.contains("directory"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn check_save_path_refuses_existing_file_without_force() {
+        let d = tmp_dir("exists");
+        let f = d.join("a.yaml");
+        std::fs::write(&f, "x").unwrap();
+        let e = check_save_path(&f, false).unwrap_err();
+        assert!(e.contains("--force"), "{e}");
+        assert!(check_save_path(&f, true).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn omitted_counts_dropped_steps() {
+        let mk = |a: Action, d: &str, r: &str| StepRecord {
+            step: 1,
+            thought: String::new(),
+            action: a,
+            decision: d.into(),
+            result: r.into(),
+            resolved: None,
+            targets: vec![],
+            shot: None,
+            shot_action: None,
+        };
+        let recs = vec![
+            mk(Action::Wait { ms: 1 }, "allowed", "ok"),
+            mk(Action::Wait { ms: 1 }, "declined by user", "not executed"),
+            mk(Action::Wait { ms: 1 }, "allowed", "error: x"),
+            mk(
+                Action::Done {
+                    summary: "s".into(),
+                },
+                "done",
+                "ok",
+            ),
+        ];
+        assert_eq!(omitted_steps(&recs), 2);
+    }
+
+    fn report(outcomes: Vec<glide_skills::StepOutcome>) -> glide_skills::ReplayReport {
+        glide_skills::ReplayReport {
+            steps: outcomes
+                .into_iter()
+                .enumerate()
+                .map(|(i, o)| (i + 1, String::new(), o, String::new()))
+                .collect(),
+            healed_skill: None,
+        }
+    }
+
+    #[test]
+    fn skill_roots_skip_the_filesystem_root() {
+        use std::path::PathBuf;
+        let s = PathBuf::from("/home/u/.config/glide/skills");
+        let c = PathBuf::from("/home/u/proj");
+        assert_eq!(
+            skill_roots(Some(s.clone()), Some(c.clone())),
+            vec![s.clone(), c]
+        );
+        assert_eq!(
+            skill_roots(Some(s.clone()), Some(PathBuf::from("/"))),
+            vec![s]
+        );
+        assert!(skill_roots(None, None).is_empty());
+    }
+
+    #[test]
+    fn run_exit_codes() {
+        use glide_skills::StepOutcome::*;
+        assert_eq!(run_exit_code(&report(vec![Executed, Executed]), false), 0);
+        assert_eq!(
+            run_exit_code(
+                &report(vec![Healed {
+                    from: [0, 0],
+                    to: [1, 1]
+                }]),
+                false
+            ),
+            0
+        );
+        assert_eq!(
+            run_exit_code(&report(vec![Executed, Failed("x".into())]), false),
+            1
+        );
+        assert_eq!(run_exit_code(&report(vec![]), false), 1);
+        assert_eq!(
+            run_exit_code(&report(vec![Executed, Skipped("c".into())]), false),
+            130
+        );
+        assert_eq!(run_exit_code(&report(vec![Executed]), true), 130);
+    }
+
+    #[test]
+    fn param_map_refuses_duplicates() {
+        let p = vec![("a".to_string(), "1".to_string()), ("b".into(), "2".into())];
+        assert_eq!(param_map(&p).unwrap().len(), 2);
+        let p = vec![("a".to_string(), "1".to_string()), ("a".into(), "2".into())];
+        assert!(param_map(&p).unwrap_err().contains("more than once"));
+    }
+
+    #[test]
+    fn replay_line_sanitizes_intent() {
+        let step = glide_skills::Step {
+            intent: "\x1b[2Jopen \u{202E}menu".into(),
+            action: Action::Wait { ms: 1 },
+            target: None,
+        };
+        let line = replay_line(
+            3,
+            &step,
+            &glide_skills::StepOutcome::Failed("\x1b]0;x".into()),
+        );
+        assert!(!line.contains('\x1b'), "{line:?}");
+        assert!(!line.contains('\u{202E}'), "{line:?}");
+        assert!(line.starts_with("[3] "), "{line:?}");
+        assert!(line.contains("FAILED"), "{line:?}");
+    }
+
+    #[test]
+    fn skill_name_defaults_to_file_stem() {
+        let p = std::path::Path::new("/tmp/open-calc.yaml");
+        assert_eq!(skill_name(p, None), "open-calc");
+        assert_eq!(skill_name(p, Some("x")), "x");
+    }
+
     #[test]
     fn a11y_status_lines() {
         assert!(a11y_status(true, true).ends_with("off (--no-a11y)"));
@@ -400,6 +1103,8 @@ mod tests {
             result: "ok".into(),
             resolved: None,
             targets: vec![],
+            shot: None,
+            shot_action: None,
         };
         let line = step_line(&r);
         assert!(!line.contains('\x1b'), "{line:?}");
@@ -417,6 +1122,8 @@ mod tests {
             result: "ok".into(),
             resolved: None,
             targets: vec![],
+            shot: None,
+            shot_action: None,
         };
         assert!(!step_line(&r).contains(&"x".repeat(301)));
     }

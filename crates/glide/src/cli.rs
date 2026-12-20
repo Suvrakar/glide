@@ -58,6 +58,62 @@ pub enum Command {
         /// Config file (default: <config dir>/glide/config.toml).
         #[arg(long)]
         config: Option<std::path::PathBuf>,
+        /// Save a successful run as a replayable skill (YAML) at this path.
+        /// Edit the file afterwards to turn literals into `{{param}}` placeholders.
+        /// Typed text is saved verbatim — review before sharing. The file is
+        /// owner-only. Exit code 3: the task finished but the skill was not saved.
+        #[arg(long, value_name = "PATH")]
+        save: Option<std::path::PathBuf>,
+        /// Name for the saved skill (default: the file name without extension).
+        #[arg(long, requires = "save")]
+        name: Option<String>,
+        /// Overwrite the --save file if it already exists.
+        #[arg(long, requires = "save")]
+        force: bool,
+        /// Don't read the accessibility tree (screenshots only).
+        #[arg(long)]
+        no_a11y: bool,
+    },
+    /// Teach a skill by doing the task yourself (X11, Windows, macOS; not Wayland).
+    /// Press Ctrl+Alt+End to finish (on a Mac keyboard: Ctrl+Option+fn+Right).
+    /// Everything you type is saved in the file.
+    Record {
+        /// Where to save the skill (YAML).
+        path: std::path::PathBuf,
+        /// Name for the skill (default: the file name without extension).
+        #[arg(long)]
+        name: Option<String>,
+        /// Overwrite an existing skill file.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Replay a saved skill, e.g. glide run note.yaml --param title=Hello.
+    /// Risky steps still ask; a lost target is healed by the model (unless --no-heal).
+    Run {
+        /// The skill file (YAML).
+        path: std::path::PathBuf,
+        /// A skill parameter, NAME=VALUE (repeatable).
+        #[arg(long = "param", value_name = "NAME=VALUE", value_parser = parse_param)]
+        params: Vec<(String, String)>,
+        /// Never call the model: a step whose target is lost fails (unless --allow-fallback).
+        #[arg(long)]
+        no_heal: bool,
+        /// Use a lost target's recorded point, but only with --no-heal or when no model
+        /// is available; if healing was tried and failed, the step still fails.
+        #[arg(long)]
+        allow_fallback: bool,
+        /// After a successful run, write healed steps back into the skill file.
+        #[arg(long, conflicts_with = "no_heal")]
+        update: bool,
+        #[arg(long, value_enum)]
+        provider: Option<crate::config::Provider>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Config file (default: <config dir>/glide/config.toml).
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
         /// Don't read the accessibility tree (screenshots only).
         #[arg(long)]
         no_a11y: bool,
@@ -80,7 +136,11 @@ impl Command {
     /// Converts an input command into an `Action`. `Shot` returns `None`.
     pub fn to_action(&self) -> Result<Option<Action>> {
         Ok(Some(match self {
-            Command::Shot { .. } | Command::Do { .. } | Command::Mcp { .. } => return Ok(None),
+            Command::Shot { .. }
+            | Command::Do { .. }
+            | Command::Record { .. }
+            | Command::Run { .. }
+            | Command::Mcp { .. } => return Ok(None),
             Command::Click {
                 x,
                 y,
@@ -105,5 +165,26 @@ impl Command {
                 dy: *dy,
             },
         }))
+    }
+}
+
+/// Parses `--param NAME=VALUE` (the value may contain `=`).
+pub fn parse_param(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_string(), v.to_string())),
+        _ => Err(format!("expected NAME=VALUE, got {s:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_param_splits_on_first_equals() {
+        assert_eq!(parse_param("a=b=c"), Ok(("a".into(), "b=c".into())));
+        assert_eq!(parse_param("title="), Ok(("title".into(), String::new())));
+        assert!(parse_param("novalue").is_err());
+        assert!(parse_param("=x").is_err());
     }
 }

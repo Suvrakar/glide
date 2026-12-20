@@ -51,6 +51,7 @@ struct Harness {
     cancel: Arc<AtomicBool>,
     steps: Vec<StepRecord>,
     retry_backoff_ms: u64,
+    keep_shots: bool,
     a11y: Option<FakeProvider>,
     wayland: bool,
 }
@@ -65,6 +66,7 @@ impl Harness {
             cancel: Arc::new(AtomicBool::new(false)),
             steps: vec![],
             retry_backoff_ms: 0,
+            keep_shots: false,
             a11y: None,
             wayland: false,
         }
@@ -102,6 +104,7 @@ impl Harness {
             options: AgentOptions {
                 max_steps,
                 retry_backoff_ms: self.retry_backoff_ms,
+                keep_shots: self.keep_shots,
                 wayland_session: self.wayland,
                 ..AgentOptions::default()
             },
@@ -519,6 +522,23 @@ async fn maps_into_driver_input_space_when_declared() {
     }
 }
 
+#[tokio::test]
+async fn keep_shots_only_for_point_actions() {
+    const TYPE: &str = r#"{"thought":"type","action":{"type":"type","text":"hi"}}"#;
+    let model = Scripted::new(&[CLICK, TYPE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.keep_shots = true;
+    h.run(&model, 10).await.unwrap();
+    assert!(h.steps[0].shot.is_some());
+    assert!(h.steps[1].shot.is_none());
+    assert!(h.steps[2].shot.is_none());
+    // Off by default.
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    assert!(h.steps[0].shot.is_none());
+}
+
 /// Elements on the 2560x1440 fake screen (shown at half size in the shot).
 fn settings_tree() -> ElementTree {
     let r = |x, y, w, h| Rect { x, y, w, h };
@@ -762,4 +782,44 @@ async fn audit_records_resolved_point_and_touched_elements() {
     assert_eq!(lines[1]["resolved"]["target"]["x"], 1280);
     assert_eq!(lines[1]["targets"][0], "push button \"Delete account\"");
     assert!(lines[2].get("resolved").is_none(), "{}", lines[2]);
+}
+
+#[tokio::test]
+async fn keep_shots_saves_an_element_target_as_its_resolved_shot_point() {
+    let model = Scripted::new(&[CLICK_SAVE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.keep_shots = true;
+    h.run(&model, 10).await.unwrap();
+    // The decision's shot is kept: the element resolved to a point.
+    assert!(h.steps[0].shot.is_some());
+    // Save's center is (200,130) on the 2560x1440 screen: (100,65) in the shot.
+    assert_eq!(
+        h.steps[0].shot_action,
+        Some(Action::Click {
+            target: Target::Point(Point { x: 100, y: 65 }),
+            button: MouseButton::Left,
+            count: 1
+        })
+    );
+    // The model's own action is kept as it was.
+    assert!(matches!(
+        &h.steps[0].action,
+        Action::Click {
+            target: Target::Element(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn unresolved_element_keeps_no_shot() {
+    let bad = r#"{"thought":"open","action":{"type":"click","target":{"kind":"element","role":"push button","name":"Open"}}}"#;
+    let model = Scripted::new(&[bad, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.keep_shots = true;
+    h.run(&model, 10).await.unwrap();
+    assert!(h.steps[0].shot.is_none());
+    assert!(h.steps[0].shot_action.is_none());
 }

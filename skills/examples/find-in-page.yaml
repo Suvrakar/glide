@@ -1,0 +1,16 @@
+# Open the find bar of the focused app (browser, editor, PDF viewer) and search.
+# Run: glide run skills/examples/find-in-page.yaml --param query="glide"
+version: 1
+name: find-in-page
+description: Open the find bar in the focused app and search for a word
+params:
+  query: { description: "Text to find" }
+steps:
+  - intent: "Open the find bar"
+    action: { type: key, combo: "ctrl+f" }
+  - intent: "Wait for the find bar"
+    action: { type: wait, ms: 300 }
+  - intent: "Select any previous search"
+    action: { type: key, combo: "ctrl+a" }
+  - intent: "Type the search text"
+    action: { type: type, text: "{{query}}" }

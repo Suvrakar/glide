@@ -35,6 +35,10 @@ The client chooses every action and writes the `intent` text shown to you. That 
 - *Mitigations:* risky actions need a desktop dialog that shows the exact action first (actions too long to show in full are denied) and the client's intent last, in «quotes»; per-session action cap and dialog cap; lockout after 3 consecutive declines or denials until restart; calls cancelled before they start are skipped, and queued calls never run after the client disconnects; every action is audited.
 - *Recommendation:* connect only clients you trust and keep `--max-actions` low.
 
+### Malicious skill files (`glide run`, MCP `run_skill`)
+
+A skill is untrusted input, treated like a model reply: each step is validated, classified by the policy (its intent is the "thought"), confirmed when risky and audited; there is no option to skip confirmations. Healed steps are also judged on the model's reply and are always printed. Over MCP, skill paths are confined to the skills directory or the working directory (canonicalized; `..` and symlink escapes refused), healing is off, and steps count toward the action cap. Where the accessibility tree is available (Phase 4a), replayed point steps are also classified against the element under them, both in `glide run` and over MCP (stricter only). Skill files hold point targets only: element targets are rejected when a skill is loaded, and `glide do --save` stores an element click as the screenshot point it resolved to. *Known gap:* as with MCP intents, a skill's intent text is self-reported, so a risky step can be described innocently. Path confinement over MCP is defense-in-depth: if the working directory is `$HOME`, every file in your home directory is in reach. Over MCP, skill steps are audited as `[mcp] skill step: ...` and the dialog says "skill step (from skill file)".
+
 ### Wayland portal restore token
 
 After you approve screen capture + remote control once, the portal's restore token is saved to `~/.local/share/glide/portal-restore-token`. Any same-user process that can read it (and launch in the same app scope; for unsandboxed apps, effectively any process of yours) can get remote control without a dialog.

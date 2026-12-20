@@ -9,7 +9,7 @@ Thanks for helping! Contributions are very welcome, especially platform testing 
 
    ```bash
    sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev \
-     libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
+     libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev libxi-dev libxtst-dev clang
    ```
 
    For `glide mcp` confirmation dialogs you also need `zenity` at runtime.
