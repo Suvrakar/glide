@@ -11,6 +11,7 @@
 - [MCP: Claude Code, Codex, Cursor](mcp.md)
 - [Wayland](wayland.md)
 - [Skills](skills.md)
+- [Voice & offline mode](voice-offline.md)
 
 # Development
 

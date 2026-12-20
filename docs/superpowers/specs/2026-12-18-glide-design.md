@@ -148,7 +148,7 @@ auto_stop = false          # also stop after 1.5 s of silence
 | 2 MCP | `glide-mcp` stdio server, docs for Claude Code/Codex/Cursor | v0.3 (first public launch) |
 | 3 Skills | `glide record`, `glide run`, self-healing replay | v0.4 (Show HN launch) |
 | 4 A11y + UI | `glide-a11y` on 3 OSes, egui overlay, Confirm dialog, hotkeys | v0.5 |
-| 5 Voice + Offline | `glide-voice`, offline preset | v0.6 |
+| 5 Voice + Offline | `glide-voice`, offline preset | v0.6 ✅ done (real-hardware voice verification pending) |
 | 6 Polish | Install scripts, `cargo-dist` releases, docs site, community skills repo | v1.0 |
 
 Each phase gets its own implementation plan in `docs/superpowers/plans/`.

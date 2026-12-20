@@ -285,8 +285,10 @@ Download a model once (the only Glide command that downloads; the file is checke
 
 ```bash
 glide voice download-model base
-glide voice list          # what's installed
+glide voice list          # what's installed (and any leftover .part file from an interrupted download)
 ```
+
+With `[model] preset = "offline"` in your config, `download-model` refuses unless you add `--allow-online`.
 
 | Model | Download | Notes |
 |---|---|---|
@@ -305,7 +307,7 @@ glide voice transcribe note.wav
 glide voice devices       # pick a microphone with --device <part of its name>
 ```
 
-Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you correct the text (and asks again). Lines typed before the question appears are ignored, and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
+Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you type the task yourself (it's shown again as `Task: "..."` and asked again). Anything typed before a question appears is discarded, and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
 
 Microphone permissions: macOS asks the first time (for your terminal app). Windows: Settings → Privacy & security → Microphone → "Let desktop apps access your microphone". Linux: PipeWire and PulseAudio work through their ALSA plugins.
 
@@ -331,7 +333,7 @@ What offline mode guarantees:
 - Speech-to-text is local, and `glide listen --offline` never downloads: a missing model is an error telling you to run `glide voice download-model base` while online.
 - All of this is checked before any screen-capture backend, portal dialog or microphone is opened. `glide run --offline` applies the same rules to healing.
 
-What it doesn't cover: other software on your machine; the one-time `glide voice download-model`, which is explicitly online; an Ollama you've configured to forward requests to the cloud. Ollama on another machine on your LAN isn't "offline"; use an SSH tunnel (`ssh -L 11434:localhost:11434 host`) so it's reachable on localhost.
+What it doesn't cover: `glide mcp` (the MCP client receives the screenshots and chooses its own model; Glide prints a note when the preset is set); other software on your machine; the one-time `glide voice download-model`, which is explicitly online; an Ollama you've configured to forward requests to the cloud. Ollama on another machine on your LAN isn't "offline"; use an SSH tunnel (`ssh -L 11434:localhost:11434 host`) so it's reachable on localhost.
 
 Setup: install [Ollama](https://ollama.com) and `ollama pull qwen2.5vl:7b`.
 
