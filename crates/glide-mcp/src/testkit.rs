@@ -40,6 +40,18 @@ impl Capturer for FlakyCapturer {
     }
 }
 
+/// A capturer that blocks each capture until a unit is received on `gate`.
+pub struct GateCapturer {
+    pub inner: FakeCapturer,
+    pub gate: std::sync::mpsc::Receiver<()>,
+}
+impl Capturer for GateCapturer {
+    fn capture_primary(&self) -> Result<Screen, CaptureError> {
+        let _ = self.gate.recv();
+        self.inner.capture_primary()
+    }
+}
+
 pub type Rig = (
     WorkerHandle,
     Arc<Mutex<Vec<Action>>>,

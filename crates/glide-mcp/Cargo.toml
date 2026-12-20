@@ -16,7 +16,7 @@ glide-engine.workspace = true
 glide-safety.workspace = true
 serde_json.workspace = true
 rmcp.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 serde.workspace = true
 anyhow.workspace = true
 base64.workspace = true

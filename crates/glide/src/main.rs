@@ -54,7 +54,12 @@ async fn main() -> Result<()> {
             );
             std::process::exit(1);
         }
-        return Ok(());
+        // The client is gone: exit now so jobs still queued on the desktop
+        // worker are never executed after the disconnect.
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(0);
     }
 
     if let Command::Shot { output, max_side } = &cli.command {

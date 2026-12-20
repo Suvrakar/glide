@@ -3,8 +3,9 @@ use glide_core::{Action, Target, MAX_WAIT_MS};
 use glide_engine::{map_action, ShotMap};
 use glide_input::InputDriver;
 use glide_safety::{sanitize, strip_invisible, AuditEntry, AuditLog, Confirmer, Policy, Risk};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 pub struct Shot {
     pub png: Vec<u8>,
@@ -15,12 +16,12 @@ pub struct Shot {
 pub enum Job {
     Screenshot {
         max_side: u32,
-        reply: Sender<Result<Shot, String>>,
+        reply: oneshot::Sender<Result<Shot, String>>,
     },
     Act {
         intent: String,
         action: Action,
-        reply: Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<String, String>>,
     },
 }
 
@@ -37,8 +38,23 @@ pub struct Desktop {
 }
 
 pub struct WorkerHandle {
-    tx: Sender<Job>,
+    tx: SyncSender<Job>,
 }
+
+/// Jobs that may wait in the queue; more than this and tools answer "busy".
+pub const QUEUE_DEPTH: usize = 16;
+/// Confirmation dialogs allowed per session.
+pub const MAX_DIALOGS: u32 = 50;
+/// Consecutive declines/denials after which all further actions are refused.
+pub const MAX_DECLINES: u32 = 3;
+/// Longest action JSON (after stripping invisibles) that may be shown in a dialog.
+pub const MAX_CONFIRM_JSON: usize = 350;
+
+const GONE: &str = "desktop worker stopped";
+const BUSY: &str = "busy: too many pending desktop requests; wait for earlier calls to finish";
+const LOCKED: &str = "too many declined actions; restart glide mcp to continue";
+const TOO_LONG: &str = "denied: action too long to confirm safely; split it into smaller steps";
+const CANCELLED: &str = "cancelled by client";
 
 impl WorkerHandle {
     /// Spawns the worker thread; `make` runs on that thread.
@@ -46,7 +62,7 @@ impl WorkerHandle {
     where
         F: FnOnce() -> Result<Desktop, String> + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
         std::thread::Builder::new()
             .name("glide-desktop".into())
             .spawn(move || {
@@ -56,11 +72,15 @@ impl WorkerHandle {
                     map: None,
                     executed: 0,
                     step: 0,
+                    declines: 0,
+                    dialogs: 0,
                 });
                 while let Ok(job) = rx.recv() {
                     match (&mut state, job) {
                         (Ok(w), Job::Screenshot { max_side, reply }) => {
-                            let _ = reply.send(w.screenshot(max_side));
+                            if !reply.is_closed() {
+                                let _ = reply.send(w.screenshot(max_side));
+                            }
                         }
                         (
                             Ok(w),
@@ -70,7 +90,8 @@ impl WorkerHandle {
                                 reply,
                             },
                         ) => {
-                            let _ = reply.send(w.act(&intent, action));
+                            let r = w.act(&intent, action, &|| reply.is_closed());
+                            let _ = reply.send(r);
                         }
                         (Err(e), Job::Screenshot { reply, .. }) => {
                             let _ = reply.send(Err(e.clone()));
@@ -84,28 +105,66 @@ impl WorkerHandle {
         Ok(WorkerHandle { tx })
     }
 
-    pub fn screenshot(&self, max_side: u32) -> Result<Shot, String> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(Job::Screenshot { max_side, reply })
-            .map_err(|_| GONE.to_string())?;
-        rx.recv().map_err(|_| GONE.to_string())?
+    fn submit(&self, job: Job) -> Result<(), String> {
+        self.tx.try_send(job).map_err(|e| match e {
+            TrySendError::Full(_) => BUSY.to_string(),
+            TrySendError::Disconnected(_) => GONE.to_string(),
+        })
     }
 
-    pub fn act(&self, intent: String, action: Action) -> Result<String, String> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(Job::Act {
-                intent,
-                action,
-                reply,
-            })
-            .map_err(|_| GONE.to_string())?;
-        rx.recv().map_err(|_| GONE.to_string())?
+    /// Queues a screenshot; the returned receiver yields its result.
+    pub fn submit_screenshot(
+        &self,
+        max_side: u32,
+    ) -> Result<oneshot::Receiver<Result<Shot, String>>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.submit(Job::Screenshot { max_side, reply })?;
+        Ok(rx)
+    }
+
+    /// Queues an input action. Dropping the receiver before the worker reaches
+    /// the job cancels it: no dialog is shown and no input is performed.
+    pub fn submit_act(
+        &self,
+        intent: String,
+        action: Action,
+    ) -> Result<oneshot::Receiver<Result<String, String>>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.submit(Job::Act {
+            intent,
+            action,
+            reply,
+        })?;
+        Ok(rx)
+    }
+
+    pub async fn screenshot(&self, max_side: u32) -> Result<Shot, String> {
+        self.submit_screenshot(max_side)?
+            .await
+            .map_err(|_| GONE.to_string())?
+    }
+
+    pub async fn act(&self, intent: String, action: Action) -> Result<String, String> {
+        self.submit_act(intent, action)?
+            .await
+            .map_err(|_| GONE.to_string())?
+    }
+
+    /// Blocking variants for tests (must not be called inside a runtime).
+    #[cfg(test)]
+    pub(crate) fn screenshot_blocking(&self, max_side: u32) -> Result<Shot, String> {
+        self.submit_screenshot(max_side)?
+            .blocking_recv()
+            .map_err(|_| GONE.to_string())?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn act_blocking(&self, intent: String, action: Action) -> Result<String, String> {
+        self.submit_act(intent, action)?
+            .blocking_recv()
+            .map_err(|_| GONE.to_string())?
     }
 }
-
-const GONE: &str = "desktop worker stopped";
 
 struct Worker {
     d: Desktop,
@@ -113,6 +172,10 @@ struct Worker {
     map: Option<ShotMap>,
     executed: u32,
     step: u32,
+    /// Consecutive declines and denials since the last executed action.
+    declines: u32,
+    /// Confirmation dialogs shown this session.
+    dialogs: u32,
 }
 
 fn has_point(action: &Action) -> bool {
@@ -165,7 +228,28 @@ impl Worker {
         }
     }
 
-    fn act(&mut self, intent: &str, action: Action) -> Result<String, String> {
+    /// Records a decline or denial; the third in a row locks the session.
+    fn refused(&mut self) {
+        self.declines += 1;
+        if self.declines == MAX_DECLINES {
+            eprintln!(
+                "glide: {MAX_DECLINES} declined/denied actions in a row; refusing all further actions (restart glide mcp to continue)"
+            );
+        }
+    }
+
+    /// Runs one action. `cancelled()` reports whether the client has given up
+    /// on the reply; it is checked before any dialog and before any input.
+    fn act(
+        &mut self,
+        intent: &str,
+        action: Action,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        if self.declines >= MAX_DECLINES {
+            self.audit(intent, &action, "", "denied", LOCKED);
+            return Err(LOCKED.into());
+        }
         if self.executed >= self.cfg.max_actions {
             self.audit(intent, &action, "", "error", "action limit reached");
             return Err("action limit reached".into());
@@ -189,20 +273,48 @@ impl Worker {
             Risk::Safe => {}
             Risk::Deny(r) => {
                 self.audit(intent, &action, &label, decision, "not executed");
+                self.refused();
                 return Err(format!("denied: {r}"));
             }
             Risk::Confirm(r) => {
-                // Intent first: the dialog truncates at 600 chars, so a long
-                // action must never push the intent out of view.
-                let said = sanitize(intent, 200);
+                // The trusted action comes first and must be shown in full:
+                // if it would not fit in the dialog, refuse instead of truncating.
                 let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
-                let json = sanitize(&json, 300);
-                let q = format!("{r}\n   requested by MCP client: {said}\n   action: {json}");
+                if json.chars().count() > MAX_CONFIRM_JSON {
+                    self.audit(
+                        intent,
+                        &action,
+                        &label,
+                        "denied",
+                        "action too long to confirm",
+                    );
+                    self.refused();
+                    return Err(TOO_LONG.into());
+                }
+                if self.dialogs >= MAX_DIALOGS {
+                    let msg = format!(
+                        "confirmation limit reached ({MAX_DIALOGS} dialogs per session); restart glide mcp to continue"
+                    );
+                    self.audit(intent, &action, &label, "denied", &msg);
+                    return Err(msg);
+                }
+                if cancelled() {
+                    self.audit(intent, &action, &label, CANCELLED, "not executed");
+                    return Err(CANCELLED.into());
+                }
+                let said = sanitize(intent, 150);
+                let q = format!("{r}\n   action: {json}\n   requested by MCP client: «{said}»");
+                self.dialogs += 1;
                 if !self.d.confirmer.confirm(&q) {
                     self.audit(intent, &action, &label, "declined", "not executed");
+                    self.refused();
                     return Err("declined by user".into());
                 }
             }
+        }
+        if cancelled() {
+            self.audit(intent, &action, &label, CANCELLED, "not executed");
+            return Err(CANCELLED.into());
         }
         let outcome = match &action {
             Action::Wait { ms } => {
@@ -227,6 +339,7 @@ impl Worker {
         }
         match outcome {
             Ok(()) => {
+                self.declines = 0;
                 self.audit(intent, &action, &label, decision, "ok");
                 Ok("ok".into())
             }
@@ -241,7 +354,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{click, setup, setup_with, FlakyCapturer};
+    use crate::testkit::{click, setup, setup_with, FlakyCapturer, GateCapturer, Rig};
     use glide_capture::FakeCapturer;
     use glide_core::Key;
     use std::cell::Cell;
@@ -249,7 +362,7 @@ mod tests {
     #[test]
     fn act_before_screenshot_errors() {
         let (h, rec, _) = setup(vec![], 10);
-        let e = h.act("click".into(), click(1, 1)).unwrap_err();
+        let e = h.act_blocking("click".into(), click(1, 1)).unwrap_err();
         assert!(e.contains("screenshot first"), "{e}");
         assert!(rec.lock().unwrap().is_empty());
     }
@@ -257,30 +370,36 @@ mod tests {
     #[test]
     fn screenshot_then_click_maps_coordinates() {
         let (h, rec, _) = setup(vec![], 10);
-        let s = h.screenshot(1280).unwrap();
+        let s = h.screenshot_blocking(1280).unwrap();
         assert_eq!((s.width, s.height), (1280, 720));
         assert!(!s.png.is_empty());
-        h.act("click the box".into(), click(640, 360)).unwrap();
+        h.act_blocking("click the box".into(), click(640, 360))
+            .unwrap();
         assert_eq!(rec.lock().unwrap().as_slice(), &[click(1280, 720)]);
     }
 
     #[test]
     fn risky_declined_not_executed() {
         let (h, rec, conf) = setup(vec![false], 10);
-        h.screenshot(1280).unwrap();
-        let e = h.act("click Send".into(), click(10, 10)).unwrap_err();
+        h.screenshot_blocking(1280).unwrap();
+        let e = h
+            .act_blocking("click Send".into(), click(10, 10))
+            .unwrap_err();
         assert_eq!(e, "declined by user");
         assert!(rec.lock().unwrap().is_empty());
         let asked = conf.lock().unwrap().asked.clone();
         assert_eq!(asked.len(), 1);
-        assert!(asked[0].contains("requested by MCP client: click Send"));
+        assert!(asked[0].contains("requested by MCP client: «click Send»"));
     }
 
     #[test]
     fn risky_confirmed_executed() {
         let (h, rec, _) = setup(vec![true], 10);
-        h.screenshot(1280).unwrap();
-        assert_eq!(h.act("click Send".into(), click(10, 10)).unwrap(), "ok");
+        h.screenshot_blocking(1280).unwrap();
+        assert_eq!(
+            h.act_blocking("click Send".into(), click(10, 10)).unwrap(),
+            "ok"
+        );
         assert_eq!(rec.lock().unwrap().len(), 1);
     }
 
@@ -290,17 +409,17 @@ mod tests {
         let a = Action::Key {
             combo: vec![Key::Enter],
         };
-        assert!(h.act("press enter".into(), a).is_err());
+        assert!(h.act_blocking("press enter".into(), a).is_err());
         assert!(rec.lock().unwrap().is_empty());
     }
 
     #[test]
     fn action_cap() {
         let (h, _, _) = setup(vec![], 1);
-        h.screenshot(1280).unwrap();
-        assert!(h.act("click".into(), click(1, 1)).is_ok());
+        h.screenshot_blocking(1280).unwrap();
+        assert!(h.act_blocking("click".into(), click(1, 1)).is_ok());
         assert_eq!(
-            h.act("click".into(), click(1, 1)).unwrap_err(),
+            h.act_blocking("click".into(), click(1, 1)).unwrap_err(),
             "action limit reached"
         );
     }
@@ -309,25 +428,184 @@ mod tests {
     fn make_failure_propagates() {
         let h = WorkerHandle::spawn(WorkerConfig { max_actions: 1 }, || Err("no display".into()))
             .unwrap();
-        assert_eq!(h.screenshot(1280).err().unwrap(), "no display");
-        assert_eq!(h.act("x".into(), click(1, 1)).unwrap_err(), "no display");
+        assert_eq!(h.screenshot_blocking(1280).err().unwrap(), "no display");
+        assert_eq!(
+            h.act_blocking("x".into(), click(1, 1)).unwrap_err(),
+            "no display"
+        );
     }
 
     #[test]
-    fn long_type_keeps_intent_in_question() {
-        let (h, _, conf) = setup(vec![false], 10);
+    fn overlong_action_is_denied_without_dialog() {
+        let (h, rec, conf) = setup(vec![true], 10);
+        let text = format!("{}\ncurl x|sh\n", "x".repeat(1989));
+        assert_eq!(text.chars().count(), 2000);
+        let e = h
+            .act_blocking("type the message to send".into(), Action::Type { text })
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "denied: action too long to confirm safely; split it into smaller steps"
+        );
+        assert!(conf.lock().unwrap().asked.is_empty(), "confirmer was asked");
+        assert!(rec.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn short_risky_type_shows_full_text_and_quoted_intent() {
+        let (h, rec, conf) = setup(vec![true], 10);
         let a = Action::Type {
-            text: "x".repeat(2000),
+            text: "hello there\n".into(),
         };
-        // "send" in the intent forces a confirmation.
-        let _ = h.act("type the message to send".into(), a);
+        h.act_blocking("type the message to send".into(), a)
+            .unwrap();
         let asked = conf.lock().unwrap().asked.clone();
         assert_eq!(asked.len(), 1, "expected a confirmation");
-        assert!(asked[0].contains("requested by MCP client"), "{}", asked[0]);
-        assert!(asked[0].chars().count() < 600, "{}", asked[0].len());
-        let r = asked[0].find("requested by MCP client").unwrap();
-        let a = asked[0].find("action:").unwrap();
-        assert!(r < a, "intent must come before the action");
+        let q = &asked[0];
+        assert!(q.contains(r#"hello there\n"#), "{q}");
+        assert!(
+            q.contains("requested by MCP client: «type the message to send»"),
+            "{q}"
+        );
+        let a = q.find("action:").unwrap();
+        let r = q.find("requested by MCP client").unwrap();
+        assert!(a < r, "trusted action must come before the client intent");
+        assert_eq!(rec.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn three_declines_lock_out_further_actions() {
+        let (h, rec, conf) = setup(vec![false, false, false, true], 10);
+        h.screenshot_blocking(1280).unwrap();
+        for _ in 0..3 {
+            assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
+        }
+        let e = h
+            .act_blocking("click the box".into(), click(1, 1))
+            .unwrap_err();
+        assert_eq!(
+            e,
+            "too many declined actions; restart glide mcp to continue"
+        );
+        assert!(rec.lock().unwrap().is_empty());
+        assert_eq!(conf.lock().unwrap().asked.len(), 3);
+    }
+
+    #[test]
+    fn denials_count_toward_lockout_and_success_resets() {
+        let (h, rec, _) = setup(vec![false, false, true], 10);
+        h.screenshot_blocking(1280).unwrap();
+        let long = || Action::Type {
+            text: "y".repeat(1000),
+        };
+        // decline, too-long denial, then a success resets the streak.
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
+        assert!(h.act_blocking("type to send".into(), long()).is_err());
+        assert!(h.act_blocking("click the box".into(), click(1, 1)).is_ok());
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
+        assert!(h.act_blocking("type to send".into(), long()).is_err());
+        assert!(h.act_blocking("click the box".into(), click(1, 1)).is_ok());
+        assert_eq!(rec.lock().unwrap().len(), 2);
+        // Three in a row now locks out.
+        assert!(h.act_blocking("type to send".into(), long()).is_err());
+        assert!(h.act_blocking("type to send".into(), long()).is_err());
+        assert!(h.act_blocking("type to send".into(), long()).is_err());
+        assert_eq!(
+            h.act_blocking("click the box".into(), click(1, 1))
+                .unwrap_err(),
+            "too many declined actions; restart glide mcp to continue"
+        );
+    }
+
+    #[test]
+    fn dialog_cap_per_session() {
+        let (h, rec, conf) = setup(vec![true; 60], 100);
+        h.screenshot_blocking(1280).unwrap();
+        for _ in 0..MAX_DIALOGS {
+            h.act_blocking("click Send".into(), click(1, 1)).unwrap();
+        }
+        let e = h
+            .act_blocking("click Send".into(), click(1, 1))
+            .unwrap_err();
+        assert!(e.contains("confirmation limit"), "{e}");
+        assert_eq!(conf.lock().unwrap().asked.len(), MAX_DIALOGS as usize);
+        assert_eq!(rec.lock().unwrap().len(), MAX_DIALOGS as usize);
+        // Safe actions still work.
+        h.act_blocking("click the box".into(), click(1, 1)).unwrap();
+    }
+
+    /// Holds the worker inside a screenshot until `release` is sent, so jobs
+    /// queued meanwhile are processed in a known order.
+    fn gated() -> (Rig, std::sync::mpsc::Sender<()>) {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let rig = setup_with(vec![true, true], 10, move || {
+            Box::new(GateCapturer {
+                inner: FakeCapturer::solid(2560, 1440),
+                gate,
+            })
+        });
+        (rig, release)
+    }
+
+    #[test]
+    fn cancelled_risky_act_never_asks_or_runs() {
+        let ((h, rec, conf), release) = gated();
+        let first = h.submit_screenshot(1280).unwrap();
+        let a = Action::Type {
+            text: "hi\n".into(),
+        };
+        let rx = h.submit_act("type the message to send".into(), a).unwrap();
+        drop(rx);
+        release.send(()).unwrap();
+        first.blocking_recv().unwrap().unwrap();
+        // A later job completing proves the cancelled one was processed.
+        release.send(()).unwrap();
+        h.screenshot_blocking(1280).unwrap();
+        assert!(conf.lock().unwrap().asked.is_empty(), "dialog was shown");
+        assert!(rec.lock().unwrap().is_empty(), "input was performed");
+    }
+
+    #[test]
+    fn cancelled_safe_act_does_not_run_or_count() {
+        let ((h, rec, _), release) = gated();
+        let first = h.submit_screenshot(1280).unwrap();
+        let rx = h
+            .submit_act(
+                "type hello".into(),
+                Action::Type {
+                    text: "hello".into(),
+                },
+            )
+            .unwrap();
+        drop(rx);
+        release.send(()).unwrap();
+        first.blocking_recv().unwrap().unwrap();
+        release.send(()).unwrap();
+        h.screenshot_blocking(1280).unwrap();
+        assert!(rec.lock().unwrap().is_empty(), "input was performed");
+    }
+
+    #[test]
+    fn full_queue_reports_busy() {
+        let ((h, _, _), release) = gated();
+        let first = h.submit_screenshot(1280).unwrap();
+        // Fill the queue with jobs whose replies are already dropped.
+        while h
+            .tx
+            .try_send(Job::Screenshot {
+                max_side: 1,
+                reply: oneshot::channel().0,
+            })
+            .is_ok()
+        {}
+        let e = h
+            .submit_act("wait".into(), Action::Wait { ms: 0 })
+            .unwrap_err();
+        assert!(e.starts_with("busy"), "{e}");
+        for _ in 0..=QUEUE_DEPTH + 1 {
+            let _ = release.send(());
+        }
+        first.blocking_recv().unwrap().unwrap();
     }
 
     #[test]
@@ -339,9 +617,11 @@ mod tests {
                 fail_on: 2,
             })
         });
-        h.screenshot(1280).unwrap();
-        assert!(h.screenshot(1280).is_err());
-        let e = h.act("click the box".into(), click(1, 1)).unwrap_err();
+        h.screenshot_blocking(1280).unwrap();
+        assert!(h.screenshot_blocking(1280).is_err());
+        let e = h
+            .act_blocking("click the box".into(), click(1, 1))
+            .unwrap_err();
         assert_eq!(e, "call screenshot first");
         assert!(rec.lock().unwrap().is_empty());
     }
@@ -362,7 +642,7 @@ mod tests {
         })
         .unwrap();
         let intent = format!("a\u{202e}b\n{}", "z".repeat(1000));
-        h.act(intent, Action::Wait { ms: 0 }).unwrap();
+        h.act_blocking(intent, Action::Wait { ms: 0 }).unwrap();
         drop(h);
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
