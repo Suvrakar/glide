@@ -4,6 +4,8 @@
 
 ## 1. Pick a model
 
+The quickest way: run `glide setup`, which asks for the provider, model and (hidden) API key, tests them and saves them. Prefer a window? `glide gui` (see [Desktop app & setup](desktop-app.md)).
+
 The default provider is Ollama, which keeps everything on your machine. It needs a vision model:
 
 ```bash

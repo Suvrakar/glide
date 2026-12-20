@@ -437,3 +437,30 @@ fn download_refused_under_offline_preset_before_network() {
         .stderr(predicate::str::contains("--allow-online"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn setup_refuses_without_a_terminal() {
+    let dir = std::env::temp_dir().join(format!("glide-setup-notty-{}", std::process::id()));
+    let cfg = dir.join("config.toml");
+    glide()
+        .args(["setup", "--config"])
+        .arg(&cfg)
+        .write_stdin("1\n\nkey\n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs an interactive terminal"));
+    assert!(!cfg.exists());
+}
+
+#[test]
+fn dry_run_setup_is_refused() {
+    let dir = std::env::temp_dir().join(format!("glide-setup-dry-{}", std::process::id()));
+    let cfg = dir.join("config.toml");
+    glide()
+        .args(["--dry-run", "setup", "--config"])
+        .arg(&cfg)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--dry-run"));
+    assert!(!cfg.exists());
+}

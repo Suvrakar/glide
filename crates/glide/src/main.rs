@@ -1,6 +1,9 @@
 mod backend;
 mod cli;
 mod config;
+#[cfg(feature = "gui")]
+mod gui_host;
+mod setup;
 mod voice_cmd;
 
 use anyhow::{bail, Context, Result};
@@ -10,6 +13,31 @@ use cli::{Cli, Command};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Gui = &cli.command {
+        if let Err(e) = run_gui(cli.dry_run) {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Command::Setup { config } = &cli.command {
+        match run_setup_cmd(cli.dry_run, config.as_deref()) {
+            Ok(setup::SetupOutcome::Saved) => return Ok(()),
+            Ok(setup::SetupOutcome::NotSaved) => std::process::exit(1),
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Command::Do {
         task,
@@ -193,6 +221,43 @@ async fn main() -> Result<()> {
     let (_capturer, mut input) = backend::open_backend(kind, remember)?;
     input.perform(&action)?;
     Ok(())
+}
+
+/// `glide gui`: the desktop app. Runs until its window is closed.
+#[cfg(feature = "gui")]
+fn run_gui(dry_run: bool) -> Result<()> {
+    if dry_run {
+        bail!("glide gui has its own Dry run switch; run it without --dry-run");
+    }
+    glide_gui::run(std::sync::Arc::new(gui_host::CliHost)).map_err(anyhow::Error::msg)
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_gui(_dry_run: bool) -> Result<()> {
+    bail!("this glide was built without the desktop app; reinstall with the default features (`cargo install glide-agent`)")
+}
+
+/// `glide setup`: interactive only (the key is typed, hidden, at a terminal).
+fn run_setup_cmd(dry_run: bool, path: Option<&std::path::Path>) -> Result<setup::SetupOutcome> {
+    use std::io::IsTerminal;
+    if dry_run {
+        bail!("glide setup has no --dry-run (it only writes the config file after asking you)");
+    }
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        bail!("glide setup needs an interactive terminal (or edit the config file by hand)");
+    }
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => config::default_config_path()
+            .context("no config directory (no home directory?); pass --config <path>")?,
+    };
+    let env_key = std::env::var_os("GLIDE_API_KEY").is_some_and(|v| !v.is_empty());
+    setup::run_setup(
+        &path,
+        &mut setup::TerminalPrompter,
+        &setup::RealTester,
+        env_key,
+    )
 }
 
 /// Runs the MCP stdio server. stdout carries protocol frames only; logs go to stderr.

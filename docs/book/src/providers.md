@@ -52,7 +52,12 @@ provider = "anthropic"   # ollama | openai | anthropic | gemini
 max_steps = 30
 # remember_portal_permission = true   # Wayland: false = ask for remote control every run, delete the saved token
 # confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
+
+[gui]
+# a11y = true            # desktop app: read the accessibility tree during runs
 ```
+
+The easiest way to write `[model]` is `glide setup` (or the Settings tab of `glide gui`): it tests the key with one short text request and saves the file owner-only (0600), keeping your comments and other sections. See [Desktop app & setup](desktop-app.md).
 
 ## Environment variables
 

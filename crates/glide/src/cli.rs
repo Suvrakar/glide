@@ -15,6 +15,15 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Open the desktop app: do a task, confirm risky steps, replay skills, settings.
+    Gui,
+    /// First-time setup: choose a provider and model, enter the API key
+    /// (hidden), test it and save it to the config file (owner-only).
+    Setup {
+        /// Config file to write (default: GLIDE_CONFIG or <config dir>/glide/config.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Save a screenshot of the primary monitor as PNG.
     Shot {
         #[arg(short, long, default_value = "screenshot.png")]
@@ -206,7 +215,9 @@ impl Command {
             | Command::Run { .. }
             | Command::Listen { .. }
             | Command::Voice { .. }
-            | Command::Mcp { .. } => return Ok(None),
+            | Command::Mcp { .. }
+            | Command::Setup { .. }
+            | Command::Gui => return Ok(None),
             Command::Click {
                 x,
                 y,

@@ -35,6 +35,14 @@ const NEWER_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum PortalError {
     #[error("portal: {0}")]
     Portal(String),
+    /// The user dismissed the portal dialog.
+    #[error("portal: {0}")]
+    Cancelled(String),
+    /// The portal answered a request with a failure (no reason given). With
+    /// a saved restore token this is how a stale token shows up (GNOME:
+    /// "No remote desktop session found").
+    #[error("portal: {0}")]
+    Rejected(String),
     #[error("pipewire: {0}")]
     PipeWire(String),
     #[error("timeout: {0}")]
@@ -45,7 +53,15 @@ pub enum PortalError {
 
 impl From<ashpd::Error> for PortalError {
     fn from(e: ashpd::Error) -> Self {
-        PortalError::Portal(e.to_string())
+        match e {
+            ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
+                PortalError::Cancelled(e.to_string())
+            }
+            ashpd::Error::Response(ashpd::desktop::ResponseError::Other) => {
+                PortalError::Rejected(e.to_string())
+            }
+            e => PortalError::Portal(e.to_string()),
+        }
     }
 }
 
@@ -72,6 +88,25 @@ fn token_file_for(mode: SessionMode, file: Option<PathBuf>) -> Option<PathBuf> {
         SessionMode::Control => file,
         SessionMode::CaptureOnly => None,
     }
+}
+
+/// Whether a session that failed to start should be retried once without
+/// the saved restore token: only when a token was offered and the portal
+/// answered the session start with a failure (a stale token makes GNOME fail
+/// with "no information"); never when the user cancelled the dialog, the
+/// worker died, D-Bus is unreachable or for local errors.
+fn retry_without_token(used_token: bool, err: &PortalError) -> bool {
+    used_token && matches!(err, PortalError::Rejected(_))
+}
+
+/// Set when a stale token was dropped and the dialog asked again.
+static STALE_TOKEN_RETRIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a saved Wayland permission was found stale (and the dialog asked
+/// again) since the last call; for front ends that don't show stderr.
+pub fn take_stale_token_notice() -> bool {
+    STALE_TOKEN_RETRIED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Persist only a control session that has somewhere to store the token.
@@ -140,23 +175,17 @@ impl PortalSession {
         let restore_token_file = token_file_for(mode, restore_token_file);
         let persist = persist_mode(mode, restore_token_file.is_some());
         let token = restore_token_file.as_deref().and_then(read_token);
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let (start_tx, start_rx) = mpsc::channel::<Result<Started, PortalError>>();
-
-        let worker = thread::Builder::new()
-            .name("glide-portal-session".into())
-            .spawn(move || worker_main(mode, persist, token, start_tx, job_rx))?;
-
-        let started = match start_rx.recv() {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let _ = worker.join();
-                return Err(e);
+        let (started, worker, job_tx) = match start_worker(mode, persist, token.clone()) {
+            Ok(s) => s,
+            Err(e) if retry_without_token(token.is_some(), &e) => {
+                if let Some(path) = &restore_token_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                eprintln!("glide: saved Wayland permission was stale; asking again");
+                STALE_TOKEN_RETRIED.store(true, std::sync::atomic::Ordering::SeqCst);
+                start_worker(mode, persist, None)?
             }
-            Err(_) => {
-                let _ = worker.join();
-                return Err(PortalError::Portal("session worker exited".into()));
-            }
+            Err(e) => return Err(e),
         };
 
         let mut session = PortalSession {
@@ -244,6 +273,32 @@ impl Drop for PortalSession {
         self.jobs.take();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
+        }
+    }
+}
+
+type StartedWorker = (Started, thread::JoinHandle<()>, mpsc::Sender<Job>);
+
+/// Starts the session worker and waits until the portal session has started.
+fn start_worker(
+    mode: SessionMode,
+    persist: PersistMode,
+    token: Option<String>,
+) -> Result<StartedWorker, PortalError> {
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (start_tx, start_rx) = mpsc::channel::<Result<Started, PortalError>>();
+    let worker = thread::Builder::new()
+        .name("glide-portal-session".into())
+        .spawn(move || worker_main(mode, persist, token, start_tx, job_rx))?;
+    match start_rx.recv() {
+        Ok(Ok(s)) => Ok((s, worker, job_tx)),
+        Ok(Err(e)) => {
+            let _ = worker.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err(PortalError::Portal("session worker exited".into()))
         }
     }
 }
@@ -551,6 +606,51 @@ mod tests {
         assert_eq!(token_file_for(SessionMode::CaptureOnly, f.clone()), None);
         assert_eq!(token_file_for(SessionMode::Control, f.clone()), f);
         assert_eq!(token_file_for(SessionMode::Control, None), None);
+    }
+
+    #[test]
+    fn stale_token_is_retried_once_only_when_the_session_start_failed() {
+        let failed =
+            PortalError::from(ashpd::Error::Response(ashpd::desktop::ResponseError::Other));
+        assert!(retry_without_token(true, &failed));
+        assert!(!retry_without_token(false, &failed), "no token was used");
+        let cancelled = PortalError::Cancelled("Portal request was cancelled".into());
+        assert!(!retry_without_token(true, &cancelled), "the user said no");
+        for other in [
+            // The worker thread died / D-Bus is down: not a stale token.
+            PortalError::Portal("session worker exited".into()),
+            PortalError::Portal("ZBus Error: no session bus".into()),
+            PortalError::Io("x".into()),
+            PortalError::PipeWire("x".into()),
+            PortalError::Timeout("x".into()),
+        ] {
+            assert!(!retry_without_token(true, &other), "{other}");
+        }
+    }
+
+    #[test]
+    fn portal_answers_are_classified() {
+        use ashpd::desktop::ResponseError;
+        let e = PortalError::from(ashpd::Error::Response(ResponseError::Cancelled));
+        assert!(matches!(e, PortalError::Cancelled(_)), "{e:?}");
+        assert_eq!(e.to_string(), "portal: Portal request was cancelled");
+        let e = PortalError::from(ashpd::Error::Response(ResponseError::Other));
+        assert!(matches!(e, PortalError::Rejected(_)), "{e:?}");
+        assert_eq!(
+            e.to_string(),
+            "portal: Portal request didn't succeed with no information"
+        );
+        assert!(matches!(
+            PortalError::from(ashpd::Error::NoResponse),
+            PortalError::Portal(_)
+        ));
+    }
+
+    #[test]
+    fn stale_notice_is_taken_once() {
+        STALE_TOKEN_RETRIED.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(take_stale_token_notice());
+        assert!(!take_stale_token_notice());
     }
 
     #[test]

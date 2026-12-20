@@ -16,6 +16,9 @@ pub enum InputError {
     Unsupported(String),
     #[error("input backend error: {0}")]
     Backend(String),
+    /// Not performed on purpose (e.g. a safety check); the text says why.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Executes `Action`s against some desktop (real or fake).
