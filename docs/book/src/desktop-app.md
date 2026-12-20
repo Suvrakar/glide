@@ -27,6 +27,8 @@ glide gui
 
 Type the task, check the provider/model line, and press **Go**. **Dry run** is on when the app opens: nothing is clicked or typed, but screenshots still go to the model (and with no explicit step limit a dry run takes 1 step, like `glide --dry-run do`). Untick it for a real run. **Stop** ends the run after the current step.
 
+**🎤 Voice input** (builds with `--features voice`): click 🎤 next to the task box to start recording (the microphone opens only now; "● Recording… click to stop" is shown), click again to stop (it also stops at `[voice] max_seconds`, default 30 s, or on silence with `auto_stop`). "Transcribing…" runs whisper locally; the cleaned text is then put into the task box, replacing it if empty or appended on a new line. It never runs anything: review or edit the text and press **Go**. **Cancel** discards the audio; audio stays in memory and is dropped right after transcription. Errors (no microphone, model not installed, no audio, heard nothing) are shown under the box. The button is disabled during runs, and greyed out with a tooltip in builds without voice. See [Voice](voice-offline.md).
+
 Each step shows the model's thought, the action (JSON) and the decision and result; all model text is sanitized. Next to the list is the latest screenshot the AI decided a click on, with the target point marked in red. This works on Wayland too (it is drawn in the app, not on the screen).
 
 ### Confirming risky steps
@@ -44,7 +46,7 @@ The Skills tab lists `*.yaml` / `*.yml` files in `<config dir>/glide/skills` (e.
 
 ### Settings
 
-Provider, model, base URL, API key (masked; leave empty to keep the saved key; "Remove the saved key" clears it), accessibility tree on/off (`[gui] a11y`) and max steps (`[safety] max_steps`). **Test** sends one short text request with the settings on screen. **Save** uses the same writer as `glide setup` (0600, comments kept).
+Provider, model, base URL, API key (masked; leave empty to keep the saved key; "Remove the saved key" clears it), accessibility tree on/off (`[gui] a11y`) and max steps (`[safety] max_steps`). **Test** sends one short text request with the settings on screen. **Save** uses the same writer as `glide setup` (0600, comments kept). Below the form, **Voice input** shows the `[voice]` model and whether it's installed, with the command to install it (`glide voice download-model base`); the app itself never downloads.
 
 ### Glide stays out of its own way
 

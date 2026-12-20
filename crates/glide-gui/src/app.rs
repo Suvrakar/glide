@@ -8,6 +8,7 @@ use crate::run::{
 };
 use crate::settings::{SettingsForm, MAX_STEPS_LIMIT};
 use crate::skills::{build_args, discover, initial_values, SkillEntry};
+use crate::voice::{default_deps, mic_button, VoicePhase, VoiceSetup, VoiceState, VOICE_BUILT};
 use eframe::egui;
 use glide_capture::Frame;
 use std::collections::BTreeMap;
@@ -42,6 +43,10 @@ pub struct GlideApp {
     custom_steps: bool,
     max_steps: u32,
     start_error: Option<String>,
+    /// 🎤 voice input into the task box.
+    voice: VoiceState,
+    /// `[voice]` settings (refreshed on every 🎤 click and settings reload).
+    voice_setup: Result<VoiceSetup, String>,
     run: RunState,
     /// The thumbnail texture and the `RunState::shot_seq` it shows.
     shot_tex: Option<(u64, egui::TextureHandle)>,
@@ -64,6 +69,7 @@ impl GlideApp {
         let settings = host.settings();
         let skills = discover(&host.skill_dirs());
         let form = settings.as_ref().ok().map(SettingsForm::from_settings);
+        let voice_setup = host.voice_setup();
         GlideApp {
             host,
             notify,
@@ -74,6 +80,8 @@ impl GlideApp {
             custom_steps: false,
             max_steps: 5,
             start_error: None,
+            voice: VoiceState::default(),
+            voice_setup,
             run: RunState::default(),
             shot_tex: None,
             exit,
@@ -104,6 +112,76 @@ impl GlideApp {
     fn reload_settings(&mut self) {
         self.settings = self.host.settings();
         self.form = self.settings.as_ref().ok().map(SettingsForm::from_settings);
+        self.voice_setup = self.host.voice_setup();
+    }
+
+    /// 🎤 clicked: start recording, or stop it.
+    fn mic_clicked(&mut self) {
+        match self.voice.phase() {
+            VoicePhase::Recording => self.voice.stop(),
+            VoicePhase::Transcribing => {}
+            VoicePhase::Idle => {
+                self.voice_setup = self.host.voice_setup();
+                let setup = match &self.voice_setup {
+                    Ok(s) => s.clone(),
+                    Err(e) => return self.voice.fail(format!("Voice input: {e}")),
+                };
+                match default_deps() {
+                    Some(deps) => self.voice.start(setup, deps, self.notify.clone()),
+                    None => self.voice.fail(crate::voice::NO_VOICE_TOOLTIP.into()),
+                }
+            }
+        }
+    }
+
+    fn mic_ui(&mut self, ui: &mut egui::Ui) {
+        let unlocked = controls_enabled(self.run.phase);
+        let b = mic_button(VOICE_BUILT, unlocked, self.voice.phase());
+        let mut text = egui::RichText::new(b.label).size(20.0);
+        if self.voice.phase() == VoicePhase::Recording {
+            text = text.color(egui::Color32::from_rgb(220, 40, 40));
+        }
+        let resp = ui
+            .add_enabled(
+                b.enabled,
+                egui::Button::new(text).min_size([44.0, 44.0].into()),
+            )
+            .on_hover_text(b.tooltip)
+            .on_disabled_hover_text(b.tooltip);
+        if resp.clicked() {
+            self.mic_clicked();
+        }
+    }
+
+    /// The line under the task box: recording / transcribing / an error.
+    fn voice_status(&mut self, ui: &mut egui::Ui) {
+        match self.voice.phase() {
+            VoicePhase::Idle => {
+                if let Some(e) = &self.voice.error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+            }
+            phase => {
+                ui.horizontal(|ui| {
+                    if phase == VoicePhase::Recording {
+                        let max = self.voice_setup.as_ref().map_or(30, |s| s.max_seconds);
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 40, 40),
+                            format!(
+                                "● Recording… click to stop ({} s, stops by itself at {max} s)",
+                                self.voice.elapsed_secs()
+                            ),
+                        );
+                    } else {
+                        ui.spinner();
+                        ui.label("Transcribing… (on this computer)");
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.voice.cancel();
+                    }
+                });
+            }
+        }
     }
 
     fn start_task(&mut self) {
@@ -196,7 +274,7 @@ impl GlideApp {
     fn run_controls(&mut self, ui: &mut egui::Ui, start: impl FnOnce(&mut GlideApp)) {
         if ui
             .add_enabled(
-                controls_enabled(self.run.phase),
+                controls_enabled(self.run.phase) && !self.voice.busy(),
                 egui::Button::new("▶ Go").min_size([80.0, 28.0].into()),
             )
             .clicked()
@@ -241,12 +319,17 @@ impl GlideApp {
         self.model_line(ui);
         ui.add_space(4.0);
         ui.label("What should Glide do?");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.task)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("e.g. open the calculator and compute 12*34"),
-        );
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - 56.0).max(120.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.task)
+                    .desired_rows(3)
+                    .desired_width(w)
+                    .hint_text("e.g. open the calculator and compute 12*34"),
+            );
+            self.mic_ui(ui);
+        });
+        self.voice_status(ui);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.dry_run, "Dry run (nothing is clicked or typed)");
             ui.separator();
@@ -431,6 +514,39 @@ impl GlideApp {
         let saved = self.settings_form_ui(ui, &mut form);
         if !saved {
             self.form = Some(form);
+        }
+        ui.separator();
+        self.voice_info(ui);
+    }
+
+    /// Read-only: the voice model in use and whether it is installed.
+    fn voice_info(&self, ui: &mut egui::Ui) {
+        ui.strong("Voice input (🎤)");
+        if !VOICE_BUILT {
+            ui.weak(crate::voice::NO_VOICE_TOOLTIP);
+        }
+        match &self.voice_setup {
+            Ok(v) => {
+                let state = if v.installed {
+                    "installed"
+                } else {
+                    "not installed"
+                };
+                ui.label(format!("Model: {} ({state})", v.model));
+                ui.weak(format!(
+                    "Language: {} · max {} s{} · transcribed on this computer, audio is never saved",
+                    v.language.as_deref().unwrap_or("auto"),
+                    v.max_seconds,
+                    if v.auto_stop { " · stops on silence" } else { "" }
+                ));
+                if !v.installed {
+                    ui.label("Install it once (downloads the model) with:");
+                    ui.monospace(v.download_command());
+                }
+            }
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
         }
     }
 
@@ -623,6 +739,11 @@ impl eframe::App for GlideApp {
         for cmd in self.run.poll(minimized) {
             self.window(ctx, cmd);
         }
+        self.voice.poll(&mut self.task);
+        if self.voice.busy() {
+            // Keeps the recording timer fresh.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         if let Some(rx) = &self.testing {
             if let Ok(r) = rx.try_recv() {
                 self.settings_msg =
@@ -667,6 +788,8 @@ impl eframe::App for GlideApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A recording in progress is discarded (the microphone closes).
+        self.voice.cancel();
         // Closing the window stops the run and denies a pending question; the
         // run's thread is joined (with a timeout) after the window is gone.
         if let Some(t) = self.run.shutdown() {

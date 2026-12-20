@@ -11,6 +11,7 @@ mod notify;
 pub mod run;
 pub mod settings;
 pub mod skills;
+pub mod voice;
 
 pub use app::{confirm_modal, take_modal_keys, ExitSlot, GlideApp, ALLOW_DELAY, ALLOW_RECT_ID};
 pub use confirm::{ConfirmPrompt, ConfirmRequest, GuiConfirmer};
@@ -18,6 +19,7 @@ pub use host::{
     Host, KeyInput, ModelNeed, ProviderKind, RunKit, RunNeeds, Settings, SettingsUpdate,
 };
 pub use run::{RunEnd, RunEvent, RunState, StepView, WINDOW_NOTE};
+pub use voice::VoiceSetup;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

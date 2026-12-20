@@ -1,8 +1,8 @@
 //! `glide gui`: the binary's side of the desktop app. Opens the same config,
 //! model, backends, policy and audit log as `glide do` / `glide run`.
-use crate::{backend, config, setup};
+use crate::{backend, config, setup, voice_cmd};
 use glide_gui::{
-    Host, KeyInput, ModelNeed, ProviderKind, RunKit, RunNeeds, Settings, SettingsUpdate,
+    Host, KeyInput, ModelNeed, ProviderKind, RunKit, RunNeeds, Settings, SettingsUpdate, VoiceSetup,
 };
 use std::path::PathBuf;
 
@@ -70,6 +70,21 @@ pub fn settings_of(
         offline: m.preset == Some(config::Preset::Offline),
         config_path: path,
     }
+}
+
+/// `[voice]` as the app's 🎤 button uses it (same rules as `glide listen`
+/// without flags). Only checks that the model file exists.
+pub fn voice_setup_of(v: &config::VoiceConfig, models_dir: PathBuf) -> Result<VoiceSetup, String> {
+    let vs = voice_cmd::voice_settings(None, None, None, false, None, v).map_err(err)?;
+    Ok(VoiceSetup {
+        model: vs.spec.name.to_string(),
+        installed: vs.spec.path_in(&models_dir).is_file(),
+        models_dir,
+        language: vs.language,
+        max_seconds: vs.max_seconds,
+        auto_stop: vs.auto_stop,
+        device: vs.device,
+    })
 }
 
 fn err(e: anyhow::Error) -> String {
@@ -223,11 +238,47 @@ impl Host for CliHost {
             .chain(cwd.map(|c| c.join("skills").join("examples")))
             .collect()
     }
+
+    fn voice_setup(&self) -> Result<VoiceSetup, String> {
+        let cfg = config::load(None).map_err(err)?;
+        voice_setup_of(&cfg.voice, voice_cmd::models_dir().map_err(err)?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_setup_follows_the_voice_config() {
+        let dir = std::env::temp_dir().join(format!("glide-gui-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = config::VoiceConfig {
+            model: "tiny.en".into(),
+            language: "en".into(),
+            max_seconds: 999,
+            auto_stop: true,
+            device: Some("  ".into()),
+        };
+        let s = voice_setup_of(&v, dir.clone()).unwrap();
+        assert_eq!(s.model, "tiny.en");
+        assert!(!s.installed);
+        assert_eq!(s.language.as_deref(), Some("en"));
+        assert_eq!(s.max_seconds, 300);
+        assert!(s.auto_stop);
+        assert_eq!(s.device, None);
+        assert_eq!(s.download_command(), "glide voice download-model tiny.en");
+        let spec = glide_voice::ModelSpec::by_name("tiny.en").unwrap();
+        std::fs::write(spec.path_in(&dir), b"x").unwrap();
+        assert!(voice_setup_of(&v, dir.clone()).unwrap().installed);
+        let bad = config::VoiceConfig {
+            model: "huge".into(),
+            ..config::VoiceConfig::default()
+        };
+        assert!(voice_setup_of(&bad, dir.clone()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn provider_mapping_round_trips_and_defaults_agree() {

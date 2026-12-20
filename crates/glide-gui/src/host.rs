@@ -186,6 +186,11 @@ pub trait Host: Send + Sync + 'static {
     fn open_run(&self, needs: &RunNeeds) -> Result<RunKit, String>;
     /// Where skills are listed from, in order.
     fn skill_dirs(&self) -> Vec<PathBuf>;
+    /// `[voice]` settings for the 🎤 button (cheap: reads the config and
+    /// checks the model file exists; never downloads).
+    fn voice_setup(&self) -> Result<crate::voice::VoiceSetup, String> {
+        Err("voice input is not set up".into())
+    }
 }
 
 #[cfg(test)]

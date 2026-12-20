@@ -1857,6 +1857,7 @@ dependencies = [
  "glide-models",
  "glide-safety",
  "glide-skills",
+ "glide-voice",
  "serde_json",
  "tokio",
  "winit",
