@@ -181,6 +181,10 @@ impl Host for CliHost {
         } else {
             backend::open_backend(kind, cfg.safety.remember_portal_permission).map_err(err)?
         };
+        #[cfg(target_os = "linux")]
+        if glide_portal::take_stale_token_notice() {
+            notes.push("saved Wayland permission was stale; asked again".into());
+        }
         let a11y = if needs.a11y {
             glide_a11y::platform_provider()
         } else {

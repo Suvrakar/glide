@@ -451,3 +451,16 @@ fn setup_refuses_without_a_terminal() {
         .stderr(predicate::str::contains("needs an interactive terminal"));
     assert!(!cfg.exists());
 }
+
+#[test]
+fn dry_run_setup_is_refused() {
+    let dir = std::env::temp_dir().join(format!("glide-setup-dry-{}", std::process::id()));
+    let cfg = dir.join("config.toml");
+    glide()
+        .args(["--dry-run", "setup", "--config"])
+        .arg(&cfg)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--dry-run"));
+    assert!(!cfg.exists());
+}

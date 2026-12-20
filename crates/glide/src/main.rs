@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
     }
 
     if let Command::Setup { config } = &cli.command {
-        match run_setup_cmd(config.as_deref()) {
+        match run_setup_cmd(cli.dry_run, config.as_deref()) {
             Ok(setup::SetupOutcome::Saved) => return Ok(()),
             Ok(setup::SetupOutcome::NotSaved) => std::process::exit(1),
             Err(e) => {
@@ -238,8 +238,11 @@ fn run_gui(_dry_run: bool) -> Result<()> {
 }
 
 /// `glide setup`: interactive only (the key is typed, hidden, at a terminal).
-fn run_setup_cmd(path: Option<&std::path::Path>) -> Result<setup::SetupOutcome> {
+fn run_setup_cmd(dry_run: bool, path: Option<&std::path::Path>) -> Result<setup::SetupOutcome> {
     use std::io::IsTerminal;
+    if dry_run {
+        bail!("glide setup has no --dry-run (it only writes the config file after asking you)");
+    }
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         bail!("glide setup needs an interactive terminal (or edit the config file by hand)");
     }
