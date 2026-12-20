@@ -12,7 +12,7 @@ mod frames;
 mod session;
 
 #[cfg(target_os = "linux")]
-pub use session::{PortalError, PortalSession, SessionMode};
+pub use session::{take_stale_token_notice, PortalError, PortalSession, SessionMode};
 
 #[cfg(target_os = "linux")]
 mod wrappers;
