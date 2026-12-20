@@ -368,15 +368,20 @@ afterwards before clicking."
             Ok(p) => p,
             Err(e) => return error(format!("run_skill: {}", glide_safety::sanitize(&e, 500))),
         };
-        let skill = glide_skills::load(&path).and_then(|t| t.bind(&a.params.unwrap_or_default()));
-        let skill = match skill {
-            Ok(s) => s,
-            Err(e) => {
+        let params = a.params.unwrap_or_default();
+        let loaded = tokio::task::spawn_blocking(move || {
+            glide_skills::load(&path).and_then(|t| t.bind(&params))
+        })
+        .await;
+        let skill = match loaded {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
                 return error(format!(
                     "run_skill {shown}: {}",
                     glide_safety::sanitize(&e.to_string(), 500)
                 ))
             }
+            Err(_) => return error(format!("run_skill {shown}: loading the skill failed")),
         };
         let rx = match self.worker.submit_run_skill(skill) {
             Ok(rx) => rx,

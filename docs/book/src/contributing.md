@@ -7,7 +7,7 @@ The full guide is [CONTRIBUTING.md](https://github.com/Suvrakar/glide/blob/main/
 1. Install Rust via <https://rustup.rs>. On Linux, install the build dependencies:
 
    ```bash
-   sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev clang
+   sudo apt-get install -y pkg-config libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libxdo-dev libxi-dev libxtst-dev clang
    ```
 
 2. Before opening a PR, run:

@@ -99,6 +99,11 @@ impl ReplayReport {
                 let Some(i) = i else {
                     return bad("step number out of range");
                 };
+                if std::mem::discriminant(&template.steps[i].action)
+                    != std::mem::discriminant(&healed.steps[i].action)
+                {
+                    return bad("a healed step's action type differs from the skill file");
+                }
                 out.steps[i].action = healed.steps[i].action.clone();
                 out.steps[i].target = healed.steps[i].target.clone();
             }
@@ -138,6 +143,8 @@ struct Resolved {
     action: Action,
     /// Set when the model re-targeted the step.
     heal: Option<Heal>,
+    /// Set when the recorded fallback point was used (`--allow-fallback`).
+    fallback: bool,
 }
 
 struct Heal {
@@ -254,6 +261,24 @@ fn heal_into(original: &Action, reply: &Action) -> Option<Action> {
             to: Target::Point(*t),
         }),
         _ => None,
+    }
+}
+
+fn all_on_screen(a: &Action, shot: &Frame) -> bool {
+    points(a).iter().all(|p| {
+        p.x >= 0
+            && p.y >= 0
+            && (p.x as i64) < shot.width as i64
+            && (p.y as i64) < shot.height as i64
+    })
+}
+
+/// A located or fallback point is never clamped: off the shot fails the step.
+fn check_on_screen(a: &Action, shot: &Frame) -> Result<(), String> {
+    if all_on_screen(a, shot) {
+        Ok(())
+    } else {
+        Err("point outside the screen".into())
     }
 }
 
@@ -442,13 +467,17 @@ impl Replayer<'_> {
                 return Ok(Resolved {
                     action: step.action.clone(),
                     heal: None,
+                    fallback: false,
                 })
             }
             Lookup::Found(point) => {
+                let action = move_to(&step.action, point);
+                check_on_screen(&action, shot)?;
                 return Ok(Resolved {
-                    action: move_to(&step.action, point),
+                    action,
                     heal: None,
-                })
+                    fallback: false,
+                });
             }
             Lookup::Lost {
                 from,
@@ -467,9 +496,12 @@ impl Replayer<'_> {
                 "glide: step {n}: {why}; using the recorded point ({}, {})",
                 fallback.x, fallback.y
             );
+            let action = move_to(&step.action, fallback);
+            check_on_screen(&action, shot)?;
             return Ok(Resolved {
-                action: move_to(&step.action, fallback),
+                action,
                 heal: None,
+                fallback: true,
             });
         }
         Err(format!("{why}; healing is off"))
@@ -518,18 +550,13 @@ impl Replayer<'_> {
                 sanitize(&serde_json::to_string(&action).unwrap_or_default(), 200)
             )
         })?;
-        let on_screen = |p: &Point| {
-            p.x >= 0
-                && p.y >= 0
-                && (p.x as i64) < shot.width as i64
-                && (p.y as i64) < shot.height as i64
-        };
-        if !points(&healed).iter().all(on_screen) {
+        if !all_on_screen(&healed, shot) {
             return Err("healing returned a point outside the screen".into());
         }
         let to = primary_point(&healed).ok_or("healing returned no point")?;
         let target = make_target(gray, to).map_err(|e| format!("healing: {e}"))?;
         Ok(Resolved {
+            fallback: false,
             action: healed,
             heal: Some(Heal {
                 from,
@@ -574,6 +601,7 @@ impl Replayer<'_> {
 
             // Only steps with a point need the screen; key, type and wait
             // steps never capture.
+            let mut used_fallback = false;
             let (action, heal, map) = if needs_screen(&step.action) {
                 let screen = match self.capturer.capture_primary() {
                     Ok(s) => s,
@@ -589,7 +617,14 @@ impl Replayer<'_> {
                     None => ShotMap::new(&screen, shot.width, shot.height),
                 };
                 match self.resolve(n, step, &shot).await {
-                    Ok(Resolved { action, heal }) => (action, heal, Some(map)),
+                    Ok(Resolved {
+                        action,
+                        heal,
+                        fallback,
+                    }) => {
+                        used_fallback = fallback;
+                        (action, heal, Some(map))
+                    }
                     Err(why) => {
                         self.fail(&mut report, n, step, why);
                         break;
@@ -653,6 +688,9 @@ impl Replayer<'_> {
                         "{r}\n   action: {json}{target}\n   skill step: {}",
                         sanitize(&step.intent, 200)
                     );
+                    if used_fallback {
+                        q.push_str("\n   (using recorded fallback point)");
+                    }
                     if let Some(h) = &heal {
                         q.push_str(&format!(
                             "\n   re-targeted by the model: {}",
@@ -1717,6 +1755,86 @@ mod tests {
         assert!(report.healed_skill.unwrap().steps[0].target.is_some());
     }
 
+    #[tokio::test]
+    async fn failed_healing_never_falls_back_even_with_allow_fallback() {
+        let recorded = scene(640, 360, 98765);
+        let s = skill(vec![click_step(
+            "press OK",
+            &recorded,
+            Point { x: 320, y: 180 },
+        )]);
+        // The model is available but its reply is unusable.
+        let model = Scripted::new(&["not json at all"]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1234));
+        setup.model = Some(&model);
+        setup.options.allow_fallback = true;
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert!(matches!(&report.steps[0].2, StepOutcome::Failed(_)));
+        assert_eq!(model.calls(), 1);
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_point_outside_the_screen_fails() {
+        // No template: the fallback is the recorded point, off the 640x360 shot.
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1));
+        setup.options.heal = false;
+        setup.options.allow_fallback = true;
+        let (run, _) = setup.run(&mut input, &untargeted(click_at(700, 50))).await;
+        let report = run.result.unwrap();
+        assert!(
+            matches!(&report.steps[0].2, StepOutcome::Failed(m) if m.contains("point outside the screen")),
+            "{:?}",
+            report.steps
+        );
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn found_drag_shifted_off_screen_fails() {
+        let recorded = scene(640, 360, 7);
+        let p = Point { x: 222, y: 141 };
+        let s = skill(vec![Step {
+            intent: "drag".into(),
+            action: Action::Drag {
+                from: Target::Point(p),
+                to: Target::Point(Point { x: 635, y: 141 }),
+            },
+            target: Some(make_target(&recorded, p).unwrap()),
+        }]);
+        let mut input = RecordingDriver::new();
+        let (run, _) = Setup::new(shifted(&recorded, 10, 5, 99))
+            .run(&mut input, &s)
+            .await;
+        let report = run.result.unwrap();
+        assert!(
+            matches!(&report.steps[0].2, StepOutcome::Failed(m) if m.contains("point outside the screen")),
+            "{:?}",
+            report.steps
+        );
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirm_prompt_notes_the_fallback_point() {
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1));
+        setup.options.heal = false;
+        setup.options.allow_fallback = true;
+        setup.answers = vec![true];
+        let s = skill(vec![step("delete the file", click_at(100, 50))]);
+        let (run, _) = setup.run(&mut input, &s).await;
+        assert_eq!(run.asked.len(), 1, "{:?}", run.result);
+        assert!(
+            run.asked[0].contains("(using recorded fallback point)"),
+            "{}",
+            run.asked[0]
+        );
+    }
+
     #[test]
     fn locate_step_offline() {
         let recorded = scene(640, 360, 7);
@@ -1824,5 +1942,10 @@ mod tests {
         short.steps.pop();
         assert!(report.apply_heals(&short).is_err());
         assert!(report.apply_heals(&template).is_ok());
+
+        // A template whose healed step is another action type is refused.
+        let mut other = template.clone();
+        other.steps[0].action = Action::Type { text: "x".into() };
+        assert!(report.apply_heals(&other).is_err());
     }
 }

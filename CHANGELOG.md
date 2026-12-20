@@ -15,10 +15,11 @@
 - Skills get the same element-under-point check in `glide run` and MCP `run_skill`; `glide run --no-a11y`. Skill files hold points only (element targets are rejected), and `glide do --save` saves an element click as the point it resolved to.
 
 ## Unreleased (v0.4: Skills)
+- Status: implemented; real-hardware verification pending.
 - Skills: a task saved as a single YAML file (`version: 1`, `params`, `steps`) with inline grayscale target crops, replayed with zero model calls.
 - `glide do "<task>" --save skill.yaml`: save a successful run as a skill (`--name`, `--force`; exit 3 if the task finished but the skill wasn't saved).
 - `glide record skill.yaml`: teach by doing the task yourself (X11, Windows, macOS; refused on Wayland). Ctrl+Alt+End finishes.
-- `glide run skill.yaml [--param k=v]...`: replay with template matching; a lost target is healed by the model (printed, never silent), or fails with `--no-heal`, or uses the recorded point with `--allow-fallback`. `--update` writes healed steps back after a successful run, keeping params. `--dry-run` prints the planned actions. Exit codes 0 / 1 / 130.
+- `glide run skill.yaml [--param k=v]...`: replay with template matching; a lost target is healed by the model (printed, never silent), or fails with `--no-heal`, or, with `--no-heal` (or when no model is available), uses the recorded point only if `--allow-fallback` is given. A recorded or shifted point outside the screen fails the step. `--update` writes healed steps back after a successful run, keeping params. `--dry-run` prints the planned actions. Exit codes 0 / 1 / 130.
 - A click or scroll step with a point but no stored target is treated like a lost target (heal, fallback or fail), never clicked blindly.
 - Replay captures the screen only for steps that have a screen point; key, type and wait steps never capture.
 - MCP: new `run_skill { path, params }` tool. Paths are confined to the glide skills directory or the server's working directory; no healing; every step counts toward the action cap and uses the same dialogs, lockout and audit log.

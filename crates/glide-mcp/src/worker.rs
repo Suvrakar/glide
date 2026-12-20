@@ -107,6 +107,7 @@ impl WorkerHandle {
                     dialogs: 0,
                     a11y_warned: false,
                     grounding: Grounding::default(),
+                    in_skill: false,
                 });
                 while let Ok(job) = rx.recv() {
                     match (&mut state, job) {
@@ -265,6 +266,9 @@ struct Worker {
     a11y_warned: bool,
     /// Grounding of the action being run, for its audit entries.
     grounding: Grounding,
+    /// A skill file's step is running (not a direct MCP tool call): the
+    /// dialog says so instead of "requested by MCP client".
+    in_skill: bool,
 }
 
 /// The resolved (input-space) action and the touched elements of one act.
@@ -325,9 +329,10 @@ impl Worker {
     /// (as the error when a step failed).
     fn run_skill(&mut self, skill: &Skill, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
         let mut lines = vec![format!(
-            "skill {}: {} steps",
+            "skill {}: {} step{}",
             sanitize(&skill.name, 100),
-            skill.steps.len()
+            skill.steps.len(),
+            if skill.steps.len() == 1 { "" } else { "s" }
         )];
         if let Err(e) = skill.validate_bound() {
             lines.push(format!("invalid skill: {}", sanitize(&e.to_string(), 300)));
@@ -362,7 +367,10 @@ impl Worker {
                 step.action.clone()
             };
             let done = matches!(action, Action::Done { .. });
-            match self.act(&intent, action, cancelled) {
+            self.in_skill = true;
+            let acted = self.act(&intent, action, cancelled);
+            self.in_skill = false;
+            match acted {
                 Ok(_) => lines.push(format!("[{n}] {shown} -> ok")),
                 Err(e) => {
                     lines.push(format!("[{n}] {shown} -> FAILED: {}", sanitize(&e, 300)));
@@ -571,8 +579,14 @@ impl Worker {
                 }
                 let said = sanitize(intent, 150);
                 let target = confirm_target_line(&touched, self.positions_trusted());
-                let q =
-                    format!("{r}\n   action: {json}{target}\n   requested by MCP client: «{said}»");
+                let q = if self.in_skill {
+                    let said = said.strip_prefix("skill step: ").unwrap_or(&said);
+                    format!(
+                        "{r}\n   action: {json}{target}\n   skill step (from skill file): «{said}»"
+                    )
+                } else {
+                    format!("{r}\n   action: {json}{target}\n   requested by MCP client: «{said}»")
+                };
                 self.dialogs += 1;
                 if !self.d.confirmer.confirm(&q) {
                     self.audit(intent, &action, &label, "declined", "not executed");
@@ -1040,7 +1054,8 @@ mod tests {
         }
         assert_eq!(conf.lock().unwrap().asked.len(), 3);
         let q = conf.lock().unwrap().asked[0].clone();
-        assert!(q.contains("skill step: send it"), "{q}");
+        assert!(q.contains("skill step (from skill file): «send it»"), "{q}");
+        assert!(!q.contains("requested by MCP client"), "{q}");
         let e = h
             .run_skill_blocking(skill_of(vec![step("b", typed("b"))]))
             .unwrap_err();
