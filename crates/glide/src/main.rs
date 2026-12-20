@@ -1,6 +1,7 @@
 mod backend;
 mod cli;
 mod config;
+mod setup;
 mod voice_cmd;
 
 use anyhow::{bail, Context, Result};
@@ -10,6 +11,20 @@ use cli::{Cli, Command};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Setup { config } = &cli.command {
+        match run_setup_cmd(config.as_deref()) {
+            Ok(setup::SetupOutcome::Saved) => return Ok(()),
+            Ok(setup::SetupOutcome::NotSaved) => std::process::exit(1),
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                std::process::exit(1);
+            }
+        }
+    }
 
     if let Command::Do {
         task,
@@ -193,6 +208,26 @@ async fn main() -> Result<()> {
     let (_capturer, mut input) = backend::open_backend(kind, remember)?;
     input.perform(&action)?;
     Ok(())
+}
+
+/// `glide setup`: interactive only (the key is typed, hidden, at a terminal).
+fn run_setup_cmd(path: Option<&std::path::Path>) -> Result<setup::SetupOutcome> {
+    use std::io::IsTerminal;
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        bail!("glide setup needs an interactive terminal (or edit the config file by hand)");
+    }
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => config::default_config_path()
+            .context("no config directory (no home directory?); pass --config <path>")?,
+    };
+    let env_key = std::env::var_os("GLIDE_API_KEY").is_some_and(|v| !v.is_empty());
+    setup::run_setup(
+        &path,
+        &mut setup::TerminalPrompter,
+        &setup::RealTester,
+        env_key,
+    )
 }
 
 /// Runs the MCP stdio server. stdout carries protocol frames only; logs go to stderr.

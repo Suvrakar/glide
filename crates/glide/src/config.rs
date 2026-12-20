@@ -79,12 +79,28 @@ impl Default for SafetyConfig {
     }
 }
 
+/// `[gui]`: settings of the desktop app (`glide gui`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct GuiConfig {
+    /// Read the accessibility tree during runs started from the app.
+    pub a11y: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        GuiConfig { a11y: true }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub model: ModelConfig,
     pub safety: SafetyConfig,
     pub voice: VoiceConfig,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub gui: GuiConfig,
 }
 
 #[derive(Clone, PartialEq)]
@@ -679,6 +695,7 @@ mod tests {
         assert_eq!(c.safety.max_steps, 5);
         assert_eq!(c.safety.confirm_words, Some(vec!["wire".to_string()]));
         assert!(c.safety.remember_portal_permission, "defaults to true");
+        assert!(c.gui.a11y, "[gui] a11y defaults to true");
         std::fs::write(&p, "[safety]\nremember_portal_permission = false\n").unwrap();
         assert!(!load(Some(&p)).unwrap().safety.remember_portal_permission);
         assert!(load(Some(&dir.join("missing.toml"))).is_err());
