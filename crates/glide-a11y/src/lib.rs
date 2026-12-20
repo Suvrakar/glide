@@ -5,6 +5,8 @@ mod atspi;
 mod platform;
 mod threaded;
 mod tree;
+#[cfg(windows)]
+mod uia;
 
 pub use platform::platform_provider;
 pub use threaded::{Backend, ThreadedProvider};

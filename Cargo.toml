@@ -28,6 +28,8 @@ xcap = "0.10"
 # Same versions xcap 0.10 uses, so nothing is duplicated.
 pipewire = "0.10"
 ashpd = { version = "0.14", default-features = false }
+# Windows only; edition 2024 / windows 0.101 need Rust 1.85.
+uiautomation = "0.26"
 # Same major as ashpd 0.14 (zbus 6), so AT-SPI does not add a second zbus.
 zbus = { version = "6.7", default-features = false, features = ["default-rt"] }
 enigo = "0.3"
