@@ -35,6 +35,9 @@ const NEWER_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 pub enum PortalError {
     #[error("portal: {0}")]
     Portal(String),
+    /// The user dismissed the portal dialog.
+    #[error("portal: {0}")]
+    Cancelled(String),
     #[error("pipewire: {0}")]
     PipeWire(String),
     #[error("timeout: {0}")]
@@ -45,7 +48,12 @@ pub enum PortalError {
 
 impl From<ashpd::Error> for PortalError {
     fn from(e: ashpd::Error) -> Self {
-        PortalError::Portal(e.to_string())
+        match e {
+            ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => {
+                PortalError::Cancelled(e.to_string())
+            }
+            e => PortalError::Portal(e.to_string()),
+        }
     }
 }
 
@@ -72,6 +80,14 @@ fn token_file_for(mode: SessionMode, file: Option<PathBuf>) -> Option<PathBuf> {
         SessionMode::Control => file,
         SessionMode::CaptureOnly => None,
     }
+}
+
+/// Whether a session that failed to start should be retried once without
+/// the saved restore token: only when a token was offered and the portal
+/// itself failed (a stale token makes GNOME fail with "no information"), never
+/// when the user cancelled the dialog or for local errors.
+fn retry_without_token(used_token: bool, err: &PortalError) -> bool {
+    used_token && matches!(err, PortalError::Portal(_))
 }
 
 /// Persist only a control session that has somewhere to store the token.
@@ -140,23 +156,16 @@ impl PortalSession {
         let restore_token_file = token_file_for(mode, restore_token_file);
         let persist = persist_mode(mode, restore_token_file.is_some());
         let token = restore_token_file.as_deref().and_then(read_token);
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
-        let (start_tx, start_rx) = mpsc::channel::<Result<Started, PortalError>>();
-
-        let worker = thread::Builder::new()
-            .name("glide-portal-session".into())
-            .spawn(move || worker_main(mode, persist, token, start_tx, job_rx))?;
-
-        let started = match start_rx.recv() {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let _ = worker.join();
-                return Err(e);
+        let (started, worker, job_tx) = match start_worker(mode, persist, token.clone()) {
+            Ok(s) => s,
+            Err(e) if retry_without_token(token.is_some(), &e) => {
+                if let Some(path) = &restore_token_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                eprintln!("glide: saved Wayland permission was stale; asking again");
+                start_worker(mode, persist, None)?
             }
-            Err(_) => {
-                let _ = worker.join();
-                return Err(PortalError::Portal("session worker exited".into()));
-            }
+            Err(e) => return Err(e),
         };
 
         let mut session = PortalSession {
@@ -244,6 +253,32 @@ impl Drop for PortalSession {
         self.jobs.take();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
+        }
+    }
+}
+
+type StartedWorker = (Started, thread::JoinHandle<()>, mpsc::Sender<Job>);
+
+/// Starts the session worker and waits until the portal session has started.
+fn start_worker(
+    mode: SessionMode,
+    persist: PersistMode,
+    token: Option<String>,
+) -> Result<StartedWorker, PortalError> {
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (start_tx, start_rx) = mpsc::channel::<Result<Started, PortalError>>();
+    let worker = thread::Builder::new()
+        .name("glide-portal-session".into())
+        .spawn(move || worker_main(mode, persist, token, start_tx, job_rx))?;
+    match start_rx.recv() {
+        Ok(Ok(s)) => Ok((s, worker, job_tx)),
+        Ok(Err(e)) => {
+            let _ = worker.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err(PortalError::Portal("session worker exited".into()))
         }
     }
 }
@@ -551,6 +586,33 @@ mod tests {
         assert_eq!(token_file_for(SessionMode::CaptureOnly, f.clone()), None);
         assert_eq!(token_file_for(SessionMode::Control, f.clone()), f);
         assert_eq!(token_file_for(SessionMode::Control, None), None);
+    }
+
+    #[test]
+    fn stale_token_is_retried_once_only_on_portal_errors() {
+        let portal =
+            PortalError::Portal("Portal request didn't succeed with no information".into());
+        assert!(retry_without_token(true, &portal));
+        assert!(!retry_without_token(false, &portal), "no token was used");
+        let cancelled = PortalError::Cancelled("Portal request was cancelled".into());
+        assert!(!retry_without_token(true, &cancelled), "the user said no");
+        for other in [
+            PortalError::Io("x".into()),
+            PortalError::PipeWire("x".into()),
+            PortalError::Timeout("x".into()),
+        ] {
+            assert!(!retry_without_token(true, &other), "{other}");
+        }
+    }
+
+    #[test]
+    fn cancel_is_its_own_error() {
+        use ashpd::desktop::ResponseError;
+        let e = PortalError::from(ashpd::Error::Response(ResponseError::Cancelled));
+        assert!(matches!(e, PortalError::Cancelled(_)), "{e:?}");
+        assert_eq!(e.to_string(), "portal: Portal request was cancelled");
+        let e = PortalError::from(ashpd::Error::Response(ResponseError::Other));
+        assert!(matches!(e, PortalError::Portal(_)), "{e:?}");
     }
 
     #[test]
