@@ -2,7 +2,9 @@
 //! freedesktop Notifications over D-Bus). Best effort: failures are ignored.
 //! Only fixed text is sent, never model text.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const SUMMARY: &str = "Glide needs your approval";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const BODY: &str = "A risky step is waiting for you in the Glide window.";
 
 #[cfg(target_os = "linux")]
