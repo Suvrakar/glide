@@ -13,6 +13,8 @@ Thanks for helping! Contributions are very welcome, especially platform testing 
    ```
 
    For `glide mcp` confirmation dialogs you also need `zenity` at runtime.
+
+   For the optional `voice` feature (`cargo build -p glide-agent --features voice`) also install `cmake libasound2-dev`; whisper.cpp is built from source with cmake and adds about 300 MB to `target/`. Set `GGML_NATIVE=OFF` for a portable (non `-march=native`) build, as CI does. Voice tests never open the microphone or load a real model; the one test that does (`crates/glide-voice/tests/real_whisper.rs`) is `#[ignore]` and manual-only.
 3. **Windows / macOS:** no extra packages are needed. On macOS, grant your terminal Screen Recording and Accessibility permissions when you first try real capture or input.
 4. Build: `cargo build`. The binary is `target/debug/glide` (package `glide-agent`, in `crates/glide`).
 

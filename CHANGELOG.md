@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (v0.6: Voice + Offline)
+- `glide listen`: push-to-talk (Enter, speak, Enter), transcribed locally with whisper.cpp, always shown, and run as a `glide do` task only after an explicit `y` (`e` edits and asks again; type-ahead is discarded; no `--yes`). Flags: `--voice-model`, `--language`, `--max-seconds`, `--auto-stop`, `--device`, plus every `glide do` model flag. The audit log records the confirmed transcript.
+- `glide voice list | download-model <name> [--force] | transcribe <wav> | devices`. Models (tiny/base/small and `.en` variants, q5_1) are pinned to a fixed Hugging Face commit and SHA-256; `download-model` is the only command that downloads, and models are re-verified before every load.
+- Voice is an opt-in build feature: `cargo install glide-agent --features voice` (needs cmake, a C++ compiler; libasound2-dev on Linux). New crate `glide-voice` (pure-Rust core; `mic` = cpal, `whisper` = whisper-rs).
+- `--offline` (`glide do`, `glide listen`, `glide run`) and `[model] preset = "offline"`: only a loopback Ollama is allowed, checked before any backend, portal or microphone opens.
+- Offline hardening of the Ollama client: proxies ignored, redirects refused, `localhost` pinned to 127.0.0.1.
+- New `[voice]` config section.
+- Every run path, including `glide run` healing, builds its model through one `prepare_model` step.
+
 ## Unreleased (v0.5: accessibility, partial)
 - Accessibility-tree grounding (`glide-a11y`: AT-SPI on Linux, UI Automation on Windows; unverified on real desktops): `glide do` lists the focused window's controls and the model can click an element by role and name; every click/scroll/drag is checked against the element under it (stricter only). Element targets are disabled on Wayland. `--no-a11y` turns it off. The audit log records the resolved action and the touched elements.
 - MCP: new `a11y_tree` tool; point actions are checked against the element under them.

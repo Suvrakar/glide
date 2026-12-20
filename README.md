@@ -46,6 +46,7 @@ every click is another model call. Glide aims to fix that:
 | Record once, replay without the model | ✅ (main branch), verification pending | ❌ | rare |
 | Accessibility-tree element targeting | 🚧 implemented (Linux X11, Windows), unverified on real desktops | varies | rare |
 | MCP server | ✅ (main branch), real-client verification pending | ❌ | some |
+| Fully offline: local model + local speech-to-text (whisper.cpp) | ✅ (main branch), real-hardware voice verification pending | ❌ | rare |
 | Native binary, no Electron | ✅ | varies | varies |
 
 *The comparison reflects our understanding as of December 2026. Corrections are welcome via issues.*
@@ -158,11 +159,19 @@ Optional config file at `~/.config/glide/config.toml` (Linux; `glide do --help` 
 provider = "anthropic"   # ollama | openai | anthropic | gemini
 # model = "claude-opus-5-5"
 # base_url = "..."
+# preset = "offline"     # local Ollama only, nothing leaves this machine (see "Offline mode")
 
 [safety]
 max_steps = 30
 # remember_portal_permission = true   # Wayland: false = ask for remote control every run, delete the saved token
 # confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
+
+[voice]                  # `glide listen` (see "Voice")
+# model = "base"         # tiny | base | small | tiny.en | base.en | small.en
+# language = "auto"      # or a code such as en, de
+# max_seconds = 30       # 1-300
+# auto_stop = false      # also stop after 1.5 s of silence
+# device = "USB"         # part of the microphone's name (glide voice devices)
 ```
 
 ### Accessibility tree (element targeting)
@@ -259,6 +268,86 @@ Safety:
 - `--max-side` sets the default screenshot size when the client doesn't choose one.
 - `run_skill` only reads skill files (`.yaml`/`.yml`) inside the glide skills directory (`~/.config/glide/skills` on Linux) or the directory `glide mcp` was started in; `..` and symlinks that lead outside are refused. Over MCP there is no healing (the client is already a model): a step whose target isn't found fails. Each step counts toward `--max-actions` and gets the same dialogs, element-under-point check, decline lockout and audit log as a single tool call.
 
+## Voice (local speech-to-text)
+
+Talk to Glide instead of typing. Speech is transcribed **on your machine** with [whisper.cpp](https://github.com/ggml-org/whisper.cpp); audio is never saved or sent anywhere.
+
+Voice is an opt-in build feature, because whisper.cpp is C++:
+
+```bash
+cargo install glide-agent --features voice
+```
+
+Build dependencies: cmake, a C++ compiler and libclang; on Linux also `libasound2-dev` (`sudo apt install cmake libasound2-dev clang`). CI builds and tests the voice feature on Linux; macOS and Windows should build but aren't tested in CI until v1.0. Without the feature, `glide listen` explains how to reinstall.
+
+Download a model once (the only Glide command that downloads; the file is checked against a pinned SHA-256):
+
+```bash
+glide voice download-model base
+glide voice list          # what's installed
+```
+
+| Model | Download | Notes |
+|---|---|---|
+| `tiny` | 32 MB | fastest, least accurate |
+| `base` (default) | 60 MB | good default on a laptop CPU |
+| `small` | 190 MB | more accurate, slower |
+
+`tiny.en`, `base.en` and `small.en` are English-only and slightly more accurate for English.
+
+Use it:
+
+```bash
+glide listen              # Enter, speak, Enter; then review
+glide --dry-run listen    # see the first step without any input
+glide voice transcribe note.wav
+glide voice devices       # pick a microphone with --device <part of its name>
+```
+
+Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you correct the text (and asks again). Lines typed before the question appears are ignored, and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
+
+Microphone permissions: macOS asks the first time (for your terminal app). Windows: Settings → Privacy & security → Microphone → "Let desktop apps access your microphone". Linux: PipeWire and PulseAudio work through their ALSA plugins.
+
+Privacy: the microphone opens only after you press Enter, and `● recording` is shown while it's open. Audio stays in memory, is dropped right after transcription, and is never written to disk or sent anywhere. Only the confirmed task text is audited.
+
+## Offline mode
+
+```bash
+glide do --offline "open the calculator"
+glide listen --offline
+```
+
+or in `config.toml`:
+
+```toml
+[model]
+preset = "offline"
+```
+
+What offline mode guarantees:
+- The only model allowed is Ollama at a loopback address (`localhost`, `127.0.0.0/8`, `[::1]`). A cloud provider or any other address (a LAN IP, `0.0.0.0`, `localhost.evil.com`, `http://localhost@evil.com`) is an error. Glide never silently rewrites your settings.
+- The model's HTTP client ignores `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, never follows redirects, and resolves `localhost` to 127.0.0.1 without a DNS lookup.
+- Speech-to-text is local, and `glide listen --offline` never downloads: a missing model is an error telling you to run `glide voice download-model base` while online.
+- All of this is checked before any screen-capture backend, portal dialog or microphone is opened. `glide run --offline` applies the same rules to healing.
+
+What it doesn't cover: other software on your machine; the one-time `glide voice download-model`, which is explicitly online; an Ollama you've configured to forward requests to the cloud. Ollama on another machine on your LAN isn't "offline"; use an SSH tunnel (`ssh -L 11434:localhost:11434 host`) so it's reachable on localhost. If your Ollama listens only on IPv6, set `base_url = "http://[::1]:11434/v1"`.
+
+Setup: install [Ollama](https://ollama.com) and `ollama pull qwen2.5vl:7b`.
+
+### Recommended local vision models (Ollama)
+
+Grounding quality (how accurately a model points at things on screen) varies a lot, so try a `--dry-run` first. All of these use the OpenAI-compatible endpoint `http://localhost:11434/v1`.
+
+| Model | Size (q4) | RAM/VRAM guide | Notes |
+|---|---|---|---|
+| `qwen2.5vl:7b` (default) | ~6 GB | 8 GB+ GPU or 16 GB RAM | Trained for absolute pixel grounding; best default |
+| `qwen2.5vl:3b` | ~3 GB | 8 GB RAM | Low-end machines; weaker on dense UIs |
+| `qwen3-vl:8b` (if in your Ollama version) | ~6 GB | as 7b | Newer Qwen VL; verify grounding with `--dry-run` |
+| `gemma3:12b` / `gemma3:4b` | ~8 / ~3 GB | 16 / 8 GB | Good reading of screen text, looser click coordinates |
+| `llama3.2-vision:11b` | ~8 GB | 16 GB | Works; coordinate accuracy lower than Qwen-VL |
+
+Tip: CPU-only inference of a 7B vision model can take 30–120 s per step. Glide's 300 s HTTP timeout allows for this.
+
 ## Roadmap
 
 | Version | Feature | Status |
@@ -268,7 +357,7 @@ Safety:
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | ✅ implemented (main branch); verification on real clients pending |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | ✅ implemented (main branch); real-hardware verification pending |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 a11y targeting implemented for Linux X11/Windows, unverified on real desktops; Wayland, macOS and overlay UI pending |
-| v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |
+| v0.6 | 🎙️ Voice commands and a fully offline mode | ✅ implemented (main branch); real-hardware voice verification pending |
 | v1.0 | 📦 Installers, docs site, community skill library | 🚧 release workflow, installers and docs site in place (no binaries until the next tagged release); skill library planned |
 
 ## Contributing
