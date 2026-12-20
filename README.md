@@ -30,7 +30,7 @@ every click is another model call. Glide aims to fix that:
 - 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. ✅ (main branch)
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
-- 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
+- 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. ✅
 - 🛡️ **Safety guardrails:** Glide asks you in the terminal before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
 - 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
@@ -45,7 +45,7 @@ every click is another model call. Glide aims to fix that:
 | Bring any model, incl. local Ollama | ✅ | ❌ single vendor | varies |
 | Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
 | Accessibility-tree element targeting | 🚧 v0.5 | varies | rare |
-| MCP server | 🚧 v0.3 | ❌ | some |
+| MCP server | ✅ | ❌ | some |
 | Native binary, no Electron | ✅ | varies | varies |
 
 *The comparison reflects our understanding as of December 2026. Corrections are welcome via issues.*
@@ -131,13 +131,35 @@ max_steps = 30
 # confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
 ```
 
+## Use Glide from Claude Code, Codex or Cursor (MCP)
+
+`glide mcp` runs an MCP server on stdio that exposes `screenshot`, `click`, `type`, `key`, `scroll`, `drag` and `wait`.
+
+Claude Code:
+
+```bash
+claude mcp add glide -- glide mcp
+```
+
+Any other MCP client (Codex, Cursor, ...):
+
+```json
+{"mcpServers": {"glide": {"command": "glide", "args": ["mcp"]}}}
+```
+
+Safety:
+- Risky steps show a desktop dialog that only you can answer. With no dialog tool (Linux without zenity/kdialog), risky steps are denied. On Linux, install one for confirmations: `sudo apt install zenity`.
+- There is a per-session action cap (`--max-actions`, default 200).
+- Every action is written to the audit log.
+- `glide --dry-run mcp` records inputs without performing them.
+
 ## Roadmap
 
 | Version | Feature | Status |
 |---|---|---|
 | v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
 | v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 agent loop and Wayland done (manual verification pending) |
-| v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | 🚧 |
+| v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | ✅ (main branch) |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |
 | v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |

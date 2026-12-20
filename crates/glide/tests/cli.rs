@@ -99,3 +99,12 @@ fn do_with_missing_required_model_fails_cleanly() {
         .stderr(predicate::str::contains("--model"));
     let _ = std::fs::remove_file(&cfg);
 }
+
+#[test]
+fn mcp_help_lists_max_actions() {
+    glide()
+        .args(["mcp", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--max-actions"));
+}

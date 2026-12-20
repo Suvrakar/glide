@@ -59,13 +59,22 @@ pub enum Command {
         #[arg(long)]
         config: Option<std::path::PathBuf>,
     },
+    /// Run an MCP server on stdio so Claude Code, Codex or Cursor can drive your desktop.
+    Mcp {
+        /// Maximum input actions per session.
+        #[arg(long, default_value_t = 200)]
+        max_actions: u32,
+        /// Accepted for compatibility; screenshot size is chosen per call by the client.
+        #[arg(long)]
+        max_side: Option<u32>,
+    },
 }
 
 impl Command {
     /// Converts an input command into an `Action`. `Shot` returns `None`.
     pub fn to_action(&self) -> Result<Option<Action>> {
         Ok(Some(match self {
-            Command::Shot { .. } | Command::Do { .. } => return Ok(None),
+            Command::Shot { .. } | Command::Do { .. } | Command::Mcp { .. } => return Ok(None),
             Command::Click {
                 x,
                 y,

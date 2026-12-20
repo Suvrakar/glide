@@ -1133,6 +1133,7 @@ dependencies = [
  "glide-core",
  "glide-engine",
  "glide-input",
+ "glide-mcp",
  "glide-models",
  "glide-portal",
  "glide-safety",

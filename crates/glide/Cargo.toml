@@ -25,6 +25,7 @@ serde_json.workspace = true
 glide-engine.workspace = true
 glide-models.workspace = true
 glide-safety.workspace = true
+glide-mcp.workspace = true
 anthropic.workspace = true
 tokio.workspace = true
 serde.workspace = true
