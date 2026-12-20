@@ -29,7 +29,7 @@ every click is another model call. Glide aims to fix that:
 
 - 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. ✅ (main branch)
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
-- 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
+- 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (AT-SPI on Linux, UI Automation on Windows), so the model can target actual UI elements and Glide checks what a click lands on, with screenshots as the fallback. ✅ (branch, real-desktop verification pending; macOS 🚧)
 - 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. ✅ (main branch), real-client verification pending
 - 🛡️ **Safety guardrails:** Glide asks you (in the terminal for `glide do`, in a desktop dialog for `glide mcp`) before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
@@ -44,7 +44,7 @@ every click is another model call. Glide aims to fix that:
 | Open source | ✅ MIT / Apache-2.0 | ❌ | ✅ |
 | Bring any model, incl. local Ollama | ✅ | ❌ single vendor | varies |
 | Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
-| Accessibility-tree element targeting | 🚧 v0.5 | varies | rare |
+| Accessibility-tree element targeting | ✅ Linux/Windows (verification pending), macOS 🚧 | varies | rare |
 | MCP server | ✅ (main branch), real-client verification pending | ❌ | some |
 | Native binary, no Electron | ✅ | varies | varies |
 
@@ -126,6 +126,7 @@ With a cloud provider, each step's screenshot is sent to that provider. Use Olla
 - **Ctrl+C** stops after the current step; press it twice to quit immediately.
 - Every step is written to an audit log (path printed at start; Glide warns if it can't create one).
 - The step limit defaults to 30 (`--max-steps`).
+- When the accessibility tree is available, a click is also checked against **the element it lands on**: a click on a button named "Delete account" asks you even if the model described it as "click the blue button", and the confirmation shows that element's name.
 
 > [!WARNING]
 > The risk heuristic is not a guarantee. Text on the screen (a web page, an email, a chat) can try to steer the model, and a harmful step that doesn't match the heuristic runs without asking. Watch the first runs, keep `--max-steps` low, use `--dry-run`, and don't run it on screens showing untrusted content with sensitive apps open.
@@ -143,9 +144,21 @@ max_steps = 30
 # confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
 ```
 
+### Accessibility tree (element targeting)
+
+Each step, `glide do` reads the interactive elements of the focused window (buttons, links, fields, menu items, ...) and gives the model a short list with their names and positions. The model can then click an element by role and name instead of guessing pixels, and Glide checks every click against the element under it (see above). If the tree is unavailable, Glide uses screenshots only. Disable it with `--no-a11y`.
+
+| OS | Backend | Status |
+|---|---|---|
+| Linux | AT-SPI over D-Bus | ✅ implemented, real-desktop verification pending. GTK/Qt/LibreOffice/Firefox expose it; Chrome and Electron apps need `--force-renderer-accessibility`. On Wayland some toolkits report window-relative positions, so element positions may be off there. |
+| Windows | UI Automation | ✅ implemented, compiled in CI, real-desktop verification pending |
+| macOS | AXUIElement | 🚧 not yet: no safe Rust binding exposes element positions; Glide uses screenshots only |
+
+Element names come from the apps, so Glide treats them like screen text: they're cleaned, shortened and marked as data, never instructions.
+
 ## Use Glide from Claude Code, Codex or Cursor (MCP)
 
-`glide mcp` runs an MCP server on stdio that exposes `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag` and `wait`.
+`glide mcp` runs an MCP server on stdio that exposes `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `wait` and `a11y_tree` (the focused window's controls with their centers in screenshot pixels, where the accessibility tree is available; `--no-a11y` turns it off).
 
 Claude Code:
 
@@ -171,6 +184,7 @@ tool_timeout_sec = 300   # leave time to answer confirmation dialogs
 Safety:
 - Risky steps show a desktop dialog that only you can answer; it shows the exact action first and the client's description last, in «quotes». An unanswered dialog closes after 120 s and the step is denied. Actions too long to show in full (e.g. long `type_text`) are denied; split them into smaller steps. On Linux, install zenity for confirmations: `sudo apt install zenity`. Without it, risky steps are denied (kdialog is not used because it can't default to No).
 - The `intent` text comes from the MCP client and is self-reported. Glide's risk heuristic looks at it, so a malicious or careless client can describe a risky step innocently, and steps that don't match the heuristic run without a dialog (up to the action cap). Only connect clients you trust, and keep `--max-actions` low.
+- When the accessibility tree is available, click/scroll/drag points are checked against the element under them, so a click on "Delete account" asks you whatever the client's `intent` says; the dialog names that element before the client's description.
 - After 3 declined or denied steps in a row, Glide refuses every further action until you restart `glide mcp`. There are also at most 50 confirmation dialogs per session.
 - If the client cancels a call (MCP `notifications/cancelled`) before Glide starts it, the call returns "cancelled by client" and the step is skipped: no dialog, no input. A step already showing its dialog or being performed is not interrupted. When the client disconnects, `glide mcp` exits and any still-queued steps are never run.
 - There is a per-session action cap (`--max-actions`, default 200).
@@ -186,7 +200,7 @@ Safety:
 | v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 agent loop done; native Wayland implemented, verification pending |
 | v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | ✅ implemented (main branch); verification on real clients pending |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
-| v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |
+| v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 a11y targeting implemented for Linux/Windows (verification pending); macOS and overlay UI pending |
 | v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |
 | v1.0 | 📦 Installers, docs site, community skill library | 🚧 |
 
