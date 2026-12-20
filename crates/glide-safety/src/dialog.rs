@@ -15,6 +15,22 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
+/// kdialog renders its text as Qt rich text; neutralize markup.
+fn qt_escape(v: &str) -> String {
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Sanitizes the question (single line, max 600 chars) then plans the dialog.
+pub fn plan_confirmation(
+    os: &str,
+    question: &str,
+    have: &dyn Fn(&str) -> bool,
+) -> Option<DialogCmd> {
+    dialog_command(os, &sanitize(question, 600), have)
+}
+
 /// Pure planner. `have(prog)` says whether a program is on PATH.
 /// The question is only ever an argv element or an env value, never spliced
 /// into a shell or script string.
@@ -30,6 +46,8 @@ pub fn dialog_command(os: &str, question: &str, have: &dyn Fn(&str) -> bool) -> 
                         s(TITLE),
                         s("--text"),
                         s(question),
+                        s("--no-markup"),
+                        s("--default-cancel"),
                         s("--width"),
                         s("480"),
                     ],
@@ -38,7 +56,7 @@ pub fn dialog_command(os: &str, question: &str, have: &dyn Fn(&str) -> bool) -> 
             } else if have("kdialog") {
                 Some(DialogCmd {
                     program: s("kdialog"),
-                    args: vec![s("--title"), s(TITLE), s("--yesno"), s(question)],
+                    args: vec![s("--title"), s(TITLE), s("--yesno"), s(&qt_escape(question))],
                     env: vec![],
                 })
             } else {
@@ -54,7 +72,7 @@ pub fn dialog_command(os: &str, question: &str, have: &dyn Fn(&str) -> bool) -> 
                 s("display dialog (item 1 of argv) with title \"Glide: confirm action\" buttons {\"Deny\",\"Allow\"} default button \"Deny\" cancel button \"Deny\""),
                 s("-e"),
                 s("end run"),
-                s(question),
+                format!("Glide wants to: {question}"),
             ],
             env: vec![],
         }),
@@ -87,7 +105,7 @@ pub struct DialogConfirmer;
 impl Confirmer for DialogConfirmer {
     fn confirm(&mut self, question: &str) -> bool {
         let q = sanitize(question, 600);
-        let Some(cmd) = dialog_command(std::env::consts::OS, &q, &on_path) else {
+        let Some(cmd) = plan_confirmation(std::env::consts::OS, question, &on_path) else {
             eprintln!("glide: refusing \"{q}\" (no confirmation dialog available)");
             return false;
         };
@@ -131,7 +149,7 @@ mod tests {
         let q = "evil\" & do shell script \"rm -rf ~\"";
         let c = dialog_command("macos", q, &|_| true).unwrap();
         assert_eq!(c.program, "osascript");
-        assert_eq!(c.args.last().unwrap(), q);
+        assert_eq!(c.args.last().unwrap(), &format!("Glide wants to: {q}"));
         assert!(c.args[..c.args.len() - 1]
             .iter()
             .all(|a| !a.contains("rm -rf")));
@@ -146,6 +164,41 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "GLIDE_Q" && v.contains("Remove-Item")));
         assert!(c.args.iter().all(|a| !a.contains("Remove-Item")));
+    }
+
+    #[test]
+    fn zenity_disables_markup_and_defaults_to_cancel() {
+        let z = dialog_command("linux", "q", &|p| p == "zenity").unwrap();
+        assert!(z.args.contains(&"--no-markup".to_string()));
+        assert!(z.args.contains(&"--default-cancel".to_string()));
+    }
+
+    #[test]
+    fn kdialog_escapes_rich_text() {
+        let k = dialog_command("linux", "a <b> & c", &|p| p == "kdialog").unwrap();
+        assert!(k.args.contains(&"a &lt;b&gt; &amp; c".to_string()));
+        assert!(!k.args.iter().any(|a| a.contains("<b>")));
+    }
+
+    #[test]
+    fn macos_prefixes_question_so_it_cannot_be_an_option() {
+        let q = "-e do shell script \"x\"";
+        let c = dialog_command("macos", q, &|_| true).unwrap();
+        assert!(c.args.last().unwrap().starts_with("Glide wants to: "));
+        assert!(c.args.iter().all(|a| a != q));
+    }
+
+    #[test]
+    fn plan_confirmation_sanitizes_and_truncates() {
+        let q = format!("line1\n{}", "a".repeat(5000));
+        let c = plan_confirmation("linux", &q, &|p| p == "zenity").unwrap();
+        let qa = &c.args[c.args.iter().position(|a| a == "--text").unwrap() + 1];
+        assert!(!qa.contains('\n'));
+        assert!(qa.chars().count() <= 601, "{}", qa.chars().count());
+        let m = plan_confirmation("macos", &q, &|_| true).unwrap();
+        let ma = m.args.last().unwrap();
+        assert!(!ma.contains('\n'));
+        assert!(ma.chars().count() <= 601 + "Glide wants to: ".len());
     }
 
     #[test]
