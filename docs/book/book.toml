@@ -1,0 +1,14 @@
+[book]
+title = "Glide"
+description = "Glide: an open-source AI desktop agent (computer-use) in Rust"
+authors = ["Glide contributors"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+git-repository-url = "https://github.com/Suvrakar/glide"
+edit-url-template = "https://github.com/Suvrakar/glide/edit/main/docs/book/{path}"
+site-url = "/glide/"
