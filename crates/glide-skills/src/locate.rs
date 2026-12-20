@@ -580,14 +580,15 @@ pub fn locate(shot: &Gray, target: &StepTarget) -> Located {
     }
 }
 
+/// Synthetic grayscale screens shared by the locator and replay tests.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_images {
+    use super::Gray;
 
     /// Deterministic xorshift noise.
-    struct Rng(u64);
+    pub struct Rng(pub u64);
     impl Rng {
-        fn next(&mut self) -> u8 {
+        pub fn next(&mut self) -> u8 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -596,7 +597,7 @@ mod tests {
     }
 
     /// A UI-ish synthetic screen: blocky value noise, fine grain, rectangles.
-    fn scene(w: u32, h: u32, seed: u64) -> Gray {
+    pub fn scene(w: u32, h: u32, seed: u64) -> Gray {
         let mut rng = Rng(seed | 1);
         let bw = w.div_ceil(6);
         let blocks: Vec<u8> = (0..bw * h.div_ceil(6)).map(|_| rng.next()).collect();
@@ -617,7 +618,7 @@ mod tests {
         g
     }
 
-    fn fill(g: &mut Gray, x: u32, y: u32, w: u32, h: u32, v: u8) {
+    pub fn fill(g: &mut Gray, x: u32, y: u32, w: u32, h: u32, v: u8) {
         for yy in y..(y + h).min(g.h) {
             for xx in x..(x + w).min(g.w) {
                 g.px[(yy * g.w + xx) as usize] = v;
@@ -626,7 +627,7 @@ mod tests {
     }
 
     /// Paste `src` into `dst` with its top-left at (x, y).
-    fn paste(dst: &mut Gray, src: &Gray, x: u32, y: u32) {
+    pub fn paste(dst: &mut Gray, src: &Gray, x: u32, y: u32) {
         for yy in 0..src.h {
             for xx in 0..src.w {
                 dst.px[((y + yy) * dst.w + x + xx) as usize] = src.px[(yy * src.w + xx) as usize];
@@ -635,7 +636,7 @@ mod tests {
     }
 
     /// A "button": bordered box with a label-like stripe pattern.
-    fn button() -> Gray {
+    pub fn button() -> Gray {
         let mut g = Gray {
             w: 60,
             h: 28,
@@ -651,6 +652,40 @@ mod tests {
         fill(&mut g, 8, 21, 40, 1, 90);
         g
     }
+
+    /// `shot` moved by (dx, dy); uncovered pixels are filled with noise.
+    pub fn shifted(shot: &Gray, dx: i32, dy: i32, seed: u64) -> Gray {
+        let mut filler = Rng(seed | 1);
+        let mut px = vec![0; shot.px.len()];
+        for y in 0..shot.h as i32 {
+            for x in 0..shot.w as i32 {
+                let (sx, sy) = (x - dx, y - dy);
+                px[(y as u32 * shot.w + x as u32) as usize] =
+                    if sx >= 0 && sy >= 0 && sx < shot.w as i32 && sy < shot.h as i32 {
+                        shot.px[(sy as u32 * shot.w + sx as u32) as usize]
+                    } else {
+                        filler.next()
+                    };
+            }
+        }
+        Gray {
+            w: shot.w,
+            h: shot.h,
+            px,
+        }
+    }
+
+    /// An opaque gray RGBA frame whose luma is exactly `g`.
+    pub fn to_frame(g: &Gray) -> glide_capture::Frame {
+        let rgba = g.px.iter().flat_map(|&v| [v, v, v, 255]).collect();
+        glide_capture::Frame::new(g.w, g.h, rgba).expect("matching buffer")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_images::*;
+    use super::*;
 
     fn assert_found_near(l: Located, want: Point) {
         match l {

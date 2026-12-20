@@ -1245,13 +1245,20 @@ dependencies = [
 name = "glide-skills"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "glide-capture",
  "glide-core",
+ "glide-engine",
+ "glide-input",
+ "glide-models",
+ "glide-safety",
  "image",
  "serde",
+ "serde_json",
  "serde_norway",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

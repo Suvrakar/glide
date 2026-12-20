@@ -5,6 +5,7 @@
 mod format;
 mod locate;
 mod prescan;
+mod replay;
 
 pub use format::{
     load, parse, save, to_yaml, ParamSpec, Skill, SkillError, Step, StepTarget,
@@ -13,3 +14,4 @@ pub use format::{
 };
 pub use locate::{decode_template, encode_template, locate, make_target, Gray, Located};
 pub use prescan::{MAX_FLOW_DEPTH, MAX_INDENT, MAX_LINE_INDICATORS, MAX_YAML_BYTES};
+pub use replay::{ReplayError, ReplayOptions, ReplayReport, Replayer, StepOutcome};

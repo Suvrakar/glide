@@ -1,0 +1,1116 @@
+//! Replaying a skill: per step capture → locate → (heal) → policy/confirm →
+//! map → input → audit. No model calls unless a step needs healing.
+use crate::{locate, make_target, Gray, Located, Skill, SkillError, Step, StepTarget};
+use glide_capture::{Capturer, Frame};
+use glide_core::{Action, Point, Target};
+use glide_engine::{map_action, parse_reply, system_prompt, AgentStep, ShotMap};
+use glide_input::InputDriver;
+use glide_models::{Message, ModelProvider, ModelRequest, Part};
+use glide_safety::{sanitize, strip_invisible, AuditEntry, AuditLog, Confirmer, Policy, Risk};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayOptions {
+    /// Long side of the screenshot (shot space) targets are matched in.
+    pub max_side: u32,
+    /// Ask the model to re-target a step whose template is not found.
+    pub heal: bool,
+    /// With `heal` off, click a lost target's recorded (scaled) point
+    /// instead of failing the step.
+    pub allow_fallback: bool,
+    /// Pause between steps.
+    pub step_delay_ms: u64,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        ReplayOptions {
+            max_side: 1280,
+            heal: true,
+            allow_fallback: false,
+            step_delay_ms: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    Executed,
+    /// The model re-targeted the step: `from` is the recorded point, `to` the
+    /// point used (shot space).
+    Healed {
+        from: [i32; 2],
+        to: [i32; 2],
+    },
+    Skipped(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayReport {
+    /// (1-based step number, intent, outcome, policy decision).
+    pub steps: Vec<(usize, String, StepOutcome, String)>,
+    /// The skill with healed steps re-targeted; `Some` only when at least one
+    /// step was healed and the whole run succeeded.
+    pub healed_skill: Option<Skill>,
+}
+
+impl ReplayReport {
+    /// Every step reached ran (executed or healed); nothing failed or was skipped.
+    pub fn succeeded(&self) -> bool {
+        !self.steps.is_empty()
+            && self
+                .steps
+                .iter()
+                .all(|(_, _, o, _)| matches!(o, StepOutcome::Executed | StepOutcome::Healed { .. }))
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ReplayError {
+    #[error(transparent)]
+    Skill(#[from] SkillError),
+    #[error("screen capture failed: {0}")]
+    Capture(String),
+}
+
+pub struct Replayer<'a> {
+    pub capturer: &'a dyn Capturer,
+    pub input: &'a mut dyn InputDriver,
+    /// `None`: healing is unavailable.
+    pub model: Option<&'a dyn ModelProvider>,
+    pub policy: &'a Policy,
+    pub confirmer: &'a mut dyn Confirmer,
+    pub audit: Option<&'a mut AuditLog>,
+    pub cancel: Arc<AtomicBool>,
+    pub options: ReplayOptions,
+    pub on_step: &'a mut dyn FnMut(usize, &Step, &StepOutcome),
+}
+
+/// How a step's action was resolved against the current screen.
+struct Resolved {
+    /// The action to run, in current shot space.
+    action: Action,
+    /// Set when the model re-targeted the step.
+    heal: Option<Heal>,
+}
+
+struct Heal {
+    from: Point,
+    to: Point,
+    /// The step's new target, cut from the current shot at `to`.
+    target: StepTarget,
+    /// What the model said about it (untrusted).
+    thought: String,
+}
+
+/// The point a step's target locates: a click's or scroll's point, or a
+/// drag's start.
+fn primary_point(a: &Action) -> Option<Point> {
+    match a {
+        Action::Click {
+            target: Target::Point(p),
+            ..
+        }
+        | Action::Scroll {
+            target: Some(Target::Point(p)),
+            ..
+        }
+        | Action::Drag {
+            from: Target::Point(p),
+            ..
+        } => Some(*p),
+        _ => None,
+    }
+}
+
+/// `a` with its primary point moved to `p`. A drag's end moves with it, so
+/// the drag keeps its recorded length and direction.
+fn move_to(a: &Action, p: Point) -> Action {
+    let Some(old) = primary_point(a) else {
+        return a.clone();
+    };
+    match a {
+        Action::Click { button, count, .. } => Action::Click {
+            target: Target::Point(p),
+            button: *button,
+            count: *count,
+        },
+        Action::Scroll { dx, dy, .. } => Action::Scroll {
+            target: Some(Target::Point(p)),
+            dx: *dx,
+            dy: *dy,
+        },
+        Action::Drag { to, .. } => Action::Drag {
+            from: Target::Point(p),
+            to: match to {
+                Target::Point(t) => Target::Point(Point {
+                    x: t.x.saturating_add(p.x.saturating_sub(old.x)),
+                    y: t.y.saturating_add(p.y.saturating_sub(old.y)),
+                }),
+                other => other.clone(),
+            },
+        },
+        other => other.clone(),
+    }
+}
+
+/// Merge a model's healing reply into the recorded action. Only the points
+/// are taken from the model (a drag's both ends); everything else — button,
+/// click count, scroll amounts — stays as recorded. `None` when the reply is
+/// a different action type or has no point.
+fn heal_into(original: &Action, reply: &Action) -> Option<Action> {
+    match (original, reply) {
+        (
+            Action::Click { .. },
+            Action::Click {
+                target: Target::Point(p),
+                ..
+            },
+        )
+        | (
+            Action::Scroll { .. },
+            Action::Scroll {
+                target: Some(Target::Point(p)),
+                ..
+            },
+        ) => Some(move_to(original, *p)),
+        (
+            Action::Drag { .. },
+            Action::Drag {
+                from: Target::Point(f),
+                to: Target::Point(t),
+            },
+        ) => Some(Action::Drag {
+            from: Target::Point(*f),
+            to: Target::Point(*t),
+        }),
+        _ => None,
+    }
+}
+
+/// The recorded fallback point, scaled from the recording's shot size to the
+/// current one.
+fn scaled_fallback(t: &StepTarget, shot_w: u32, shot_h: u32) -> Point {
+    let scale = |v: i32, cur: u32, rec: u32| (v as i64 * cur as i64 / rec.max(1) as i64) as i32;
+    Point {
+        x: scale(t.fallback_point[0], shot_w, t.shot_size[0]),
+        y: scale(t.fallback_point[1], shot_h, t.shot_size[1]),
+    }
+}
+
+fn risk_label(risk: &Risk) -> String {
+    match risk {
+        Risk::Safe => "safe".to_string(),
+        Risk::Confirm(r) => format!("confirm: {r}"),
+        Risk::Deny(r) => format!("deny: {r}"),
+    }
+}
+
+/// One finished step, for the audit log, the report and `on_step`.
+struct Record<'s> {
+    n: usize,
+    step: &'s Step,
+    action: Option<Action>,
+    risk: String,
+    outcome: StepOutcome,
+    decision: String,
+    result: String,
+}
+
+impl Replayer<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    async fn sleep_cancellable(&self, ms: u64) {
+        let mut left = ms;
+        while left > 0 && !self.cancelled() {
+            let slice = left.min(50);
+            tokio::time::sleep(Duration::from_millis(slice)).await;
+            left -= slice;
+        }
+    }
+
+    fn record(&mut self, report: &mut ReplayReport, r: Record<'_>) {
+        if let Some(log) = self.audit.as_deref_mut() {
+            let entry = AuditEntry {
+                step: u32::try_from(r.n).unwrap_or(u32::MAX),
+                thought: format!("[skill] {}", r.step.intent),
+                action: r.action,
+                risk: r.risk,
+                decision: r.decision.clone(),
+                result: r.result,
+            };
+            if let Err(e) = log.record(&entry) {
+                eprintln!("glide: audit log write failed: {e}");
+            }
+        }
+        (self.on_step)(r.n, r.step, &r.outcome);
+        report
+            .steps
+            .push((r.n, r.step.intent.clone(), r.outcome, r.decision));
+    }
+
+    /// Record a step that stopped the run before anything was executed.
+    fn fail(&mut self, report: &mut ReplayReport, n: usize, step: &Step, why: String) {
+        self.record(
+            report,
+            Record {
+                n,
+                step,
+                action: Some(step.action.clone()),
+                risk: String::new(),
+                outcome: StepOutcome::Failed(why.clone()),
+                decision: "failed".into(),
+                result: why,
+            },
+        );
+    }
+
+    /// Point the step's action at its target on the current shot: locate the
+    /// template; if it is lost, heal with the model, fall back to the
+    /// recorded point, or fail.
+    async fn resolve(&self, n: usize, step: &Step, shot: &Frame) -> Result<Resolved, String> {
+        let as_is = Resolved {
+            action: step.action.clone(),
+            heal: None,
+        };
+        let (Some(from), Some(target)) = (primary_point(&step.action), &step.target) else {
+            return Ok(as_is);
+        };
+        let gray = Gray::from_rgba(shot);
+        let why = match locate(&gray, target) {
+            Located::Found { point, .. } => {
+                return Ok(Resolved {
+                    action: move_to(&step.action, point),
+                    heal: None,
+                })
+            }
+            Located::Ambiguous { best, second } => {
+                format!("target is ambiguous (two matches, scores {best:.2} and {second:.2})")
+            }
+            Located::NotFound { best } => format!("target not found (best score {best:.2})"),
+        };
+        if self.options.heal {
+            return match self.model {
+                Some(model) => self.heal(model, step, shot, &gray, from).await,
+                None => Err(format!("{why}; no model is available to heal it")),
+            };
+        }
+        if self.options.allow_fallback {
+            let p = scaled_fallback(target, shot.width, shot.height);
+            eprintln!(
+                "glide: step {n}: {why}; using the recorded point ({}, {})",
+                p.x, p.y
+            );
+            return Ok(Resolved {
+                action: move_to(&step.action, p),
+                heal: None,
+            });
+        }
+        Err(format!("{why}; healing is off"))
+    }
+
+    /// Ask the model for the equivalent action on the current screen. Only a
+    /// reply of the same action type is accepted.
+    async fn heal(
+        &self,
+        model: &dyn ModelProvider,
+        step: &Step,
+        shot: &Frame,
+        gray: &Gray,
+        from: Point,
+    ) -> Result<Resolved, String> {
+        let png = shot
+            .to_png()
+            .map_err(|e| format!("healing: screenshot encode failed: {e}"))?;
+        let original = serde_json::to_string(&step.action).unwrap_or_default();
+        let text = format!(
+            "Replay a recorded step. Intent: \"{}\". The original action was {original}. \
+             Return the equivalent action for the current screen (same type), or done if the \
+             target is absent.",
+            step.intent
+        );
+        let req = ModelRequest {
+            system: system_prompt(shot.width, shot.height),
+            messages: vec![Message::user(vec![Part::Text(text), Part::Png(png)])],
+        };
+        let reply = model
+            .complete(&req)
+            .await
+            .map_err(|e| format!("healing failed: {}", sanitize(&e.to_string(), 300)))?;
+        let AgentStep { thought, action } = parse_reply(&reply)
+            .map_err(|e| format!("healing reply unusable: {}", sanitize(&e.to_string(), 300)))?;
+        if let Action::Done { summary } = &action {
+            return Err(format!(
+                "healing: the model reports the target is absent: {}",
+                sanitize(summary, 200)
+            ));
+        }
+        let healed = heal_into(&step.action, &action).ok_or_else(|| {
+            format!(
+                "healing returned a different action ({}); expected the recorded type",
+                strip_invisible(&serde_json::to_string(&action).unwrap_or_default())
+            )
+        })?;
+        let to = primary_point(&healed).ok_or("healing returned no point")?;
+        let target = make_target(gray, to).map_err(|e| format!("healing: {e}"))?;
+        Ok(Resolved {
+            action: healed,
+            heal: Some(Heal {
+                from,
+                to,
+                target,
+                thought,
+            }),
+        })
+    }
+
+    pub async fn run(&mut self, skill: &Skill) -> Result<ReplayReport, ReplayError> {
+        // Only concrete skills replay: params must already be bound.
+        skill.validate_bound()?;
+        let mut report = ReplayReport {
+            steps: Vec::new(),
+            healed_skill: None,
+        };
+        let mut updated = skill.clone();
+        let mut any_healed = false;
+        let last = skill.steps.len();
+
+        for (i, step) in skill.steps.iter().enumerate() {
+            let n = i + 1;
+            if self.cancelled() {
+                self.record(
+                    &mut report,
+                    Record {
+                        n,
+                        step,
+                        action: Some(step.action.clone()),
+                        risk: String::new(),
+                        outcome: StepOutcome::Skipped("cancelled by user".into()),
+                        decision: "cancelled by user".into(),
+                        result: "not executed".into(),
+                    },
+                );
+                break;
+            }
+
+            let screen = match self.capturer.capture_primary() {
+                Ok(s) => s,
+                Err(e) => {
+                    let err = ReplayError::Capture(e.to_string());
+                    self.fail(&mut report, n, step, err.to_string());
+                    return Err(err);
+                }
+            };
+            let shot = screen.frame.downscale_to_max(self.options.max_side);
+            let map = match self.input.input_space() {
+                Some((w, h)) => ShotMap::for_input_space(shot.width, shot.height, w, h),
+                None => ShotMap::new(&screen, shot.width, shot.height),
+            };
+
+            let Resolved { action, heal } = match self.resolve(n, step, &shot).await {
+                Ok(r) => r,
+                Err(why) => {
+                    self.fail(&mut report, n, step, why);
+                    break;
+                }
+            };
+
+            if let Action::Done { .. } = &action {
+                self.record(
+                    &mut report,
+                    Record {
+                        n,
+                        step,
+                        action: Some(action),
+                        risk: "safe".into(),
+                        outcome: StepOutcome::Executed,
+                        decision: "done".into(),
+                        result: "ok".into(),
+                    },
+                );
+                break;
+            }
+
+            if let Err(e) = action.validate() {
+                self.fail(&mut report, n, step, format!("invalid action: {e}"));
+                break;
+            }
+
+            // The skill is untrusted, like a model: the intent is the thought.
+            let risk = self.policy.classify(&step.intent, &action);
+            let (decision, execute) = match &risk {
+                Risk::Safe => ("allowed".to_string(), true),
+                Risk::Deny(r) => (format!("denied: {r}"), false),
+                Risk::Confirm(r) => {
+                    let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
+                    let mut q = format!(
+                        "{r}\n   action: {json}\n   skill step: {}",
+                        sanitize(&step.intent, 200)
+                    );
+                    if let Some(h) = &heal {
+                        q.push_str(&format!(
+                            "\n   re-targeted by the model: {}",
+                            sanitize(&h.thought, 200)
+                        ));
+                    }
+                    if self.confirmer.confirm(&q) {
+                        ("confirmed".to_string(), true)
+                    } else {
+                        ("declined by user".to_string(), false)
+                    }
+                }
+            };
+
+            if !execute {
+                self.record(
+                    &mut report,
+                    Record {
+                        n,
+                        step,
+                        action: Some(action),
+                        risk: risk_label(&risk),
+                        outcome: StepOutcome::Failed(decision.clone()),
+                        decision,
+                        result: "not executed".into(),
+                    },
+                );
+                break;
+            }
+
+            if self.cancelled() {
+                self.record(
+                    &mut report,
+                    Record {
+                        n,
+                        step,
+                        action: Some(action),
+                        risk: risk_label(&risk),
+                        outcome: StepOutcome::Skipped("cancelled by user".into()),
+                        decision: "cancelled by user".into(),
+                        result: "not executed".into(),
+                    },
+                );
+                break;
+            }
+
+            let result = if let Action::Wait { ms } = action {
+                self.sleep_cancellable(ms).await;
+                Ok(())
+            } else {
+                self.input
+                    .perform(&map_action(&action, &map))
+                    .map_err(|e| format!("input error: {e}"))
+            };
+
+            let outcome = match (&result, &heal) {
+                (Err(e), _) => StepOutcome::Failed(e.clone()),
+                (Ok(()), Some(h)) => StepOutcome::Healed {
+                    from: [h.from.x, h.from.y],
+                    to: [h.to.x, h.to.y],
+                },
+                (Ok(()), None) => StepOutcome::Executed,
+            };
+            if let (Ok(()), Some(h)) = (&result, heal) {
+                // Healing never runs silently.
+                eprintln!(
+                    "glide: step {n} healed: target moved from ({}, {}) to ({}, {})",
+                    h.from.x, h.from.y, h.to.x, h.to.y
+                );
+                updated.steps[i].action = action.clone();
+                updated.steps[i].target = Some(h.target);
+                any_healed = true;
+            }
+            let failed = result.is_err();
+            self.record(
+                &mut report,
+                Record {
+                    n,
+                    step,
+                    action: Some(action),
+                    risk: risk_label(&risk),
+                    outcome,
+                    decision,
+                    result: result.err().unwrap_or_else(|| "ok".into()),
+                },
+            );
+            if failed {
+                break;
+            }
+            if n < last {
+                self.sleep_cancellable(self.options.step_delay_ms).await;
+            }
+        }
+
+        if any_healed && report.succeeded() {
+            report.healed_skill = Some(updated);
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locate::test_images::{button, paste, scene, shifted, to_frame};
+    use crate::ParamSpec;
+    use async_trait::async_trait;
+    use glide_capture::FakeCapturer;
+    use glide_core::{Key, MouseButton};
+    use glide_input::{InputError, RecordingDriver};
+    use glide_models::ModelError;
+    use glide_safety::ScriptedConfirmer;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// Returns canned replies in order and records every request.
+    struct Scripted {
+        replies: Mutex<Vec<String>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    impl Scripted {
+        fn new(replies: &[&str]) -> Self {
+            Scripted {
+                replies: Mutex::new(replies.iter().rev().map(|s| s.to_string()).collect()),
+                requests: Mutex::new(vec![]),
+            }
+        }
+        fn calls(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
+            self.requests.lock().unwrap().push(req.clone());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop()
+                .ok_or(ModelError::BadResponse("script exhausted".into()))
+        }
+    }
+
+    /// A recording driver with its own (portal-like) coordinate space.
+    struct SpaceDriver {
+        inner: RecordingDriver,
+        space: (u32, u32),
+    }
+
+    impl InputDriver for SpaceDriver {
+        fn perform(&mut self, action: &Action) -> Result<(), InputError> {
+            self.inner.perform(action)
+        }
+        fn input_space(&self) -> Option<(u32, u32)> {
+            Some(self.space)
+        }
+    }
+
+    fn opts() -> ReplayOptions {
+        ReplayOptions {
+            step_delay_ms: 0,
+            ..ReplayOptions::default()
+        }
+    }
+
+    fn click_at(x: i32, y: i32) -> Action {
+        Action::Click {
+            target: Target::Point(Point { x, y }),
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
+
+    fn step(intent: &str, action: Action) -> Step {
+        Step {
+            intent: intent.into(),
+            action,
+            target: None,
+        }
+    }
+
+    /// A click step recorded on `shot` at `p`, with its template.
+    fn click_step(intent: &str, shot: &Gray, p: Point) -> Step {
+        Step {
+            intent: intent.into(),
+            action: click_at(p.x, p.y),
+            target: Some(make_target(shot, p).unwrap()),
+        }
+    }
+
+    fn skill(steps: Vec<Step>) -> Skill {
+        Skill {
+            name: "test".into(),
+            description: String::new(),
+            params: BTreeMap::new(),
+            steps,
+            version: 1,
+        }
+    }
+
+    struct Run {
+        result: Result<ReplayReport, ReplayError>,
+        seen: Vec<(usize, StepOutcome)>,
+        asked: Vec<String>,
+    }
+
+    struct Setup<'m> {
+        frames: Vec<Gray>,
+        model: Option<&'m dyn ModelProvider>,
+        answers: Vec<bool>,
+        options: ReplayOptions,
+        audit: Option<AuditLog>,
+        cancel_after: Option<usize>,
+    }
+
+    impl<'m> Setup<'m> {
+        fn new(frame: Gray) -> Self {
+            Setup {
+                frames: vec![frame],
+                model: None,
+                answers: vec![],
+                options: opts(),
+                audit: None,
+                cancel_after: None,
+            }
+        }
+
+        async fn run(
+            mut self,
+            input: &mut dyn InputDriver,
+            skill: &Skill,
+        ) -> (Run, Option<AuditLog>) {
+            let capturer = FakeCapturer::sequence(self.frames.iter().map(to_frame).collect());
+            let policy = Policy::default();
+            let mut confirmer = ScriptedConfirmer::new(self.answers);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let flag = cancel.clone();
+            let cancel_after = self.cancel_after;
+            let mut seen = vec![];
+            let mut on_step = |n: usize, _: &Step, o: &StepOutcome| {
+                seen.push((n, o.clone()));
+                if cancel_after == Some(n) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            };
+            let result = Replayer {
+                capturer: &capturer,
+                input,
+                model: self.model,
+                policy: &policy,
+                confirmer: &mut confirmer,
+                audit: self.audit.as_mut(),
+                cancel,
+                options: self.options,
+                on_step: &mut on_step,
+            }
+            .run(skill)
+            .await;
+            (
+                Run {
+                    result,
+                    seen,
+                    asked: confirmer.asked,
+                },
+                self.audit,
+            )
+        }
+    }
+
+    fn outcomes(r: &ReplayReport) -> Vec<StepOutcome> {
+        r.steps.iter().map(|(_, _, o, _)| o.clone()).collect()
+    }
+
+    fn near(a: &Action, x: i32, y: i32, tol: i32) -> bool {
+        match a {
+            Action::Click {
+                target: Target::Point(p),
+                ..
+            } => (p.x - x).abs() <= tol && (p.y - y).abs() <= tol,
+            _ => false,
+        }
+    }
+
+    fn healed_click(x: i32, y: i32) -> String {
+        format!(
+            r#"{{"thought":"the button moved","action":{{"type":"click","target":{{"kind":"point","x":{x},"y":{y}}}}}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn clicks_the_shifted_spot_in_screen_coordinates() {
+        let recorded = scene(640, 360, 7);
+        let p = Point { x: 222, y: 141 };
+        let s = skill(vec![click_step("open the menu", &recorded, p)]);
+        let model = Scripted::new(&[]);
+        let mut input = SpaceDriver {
+            inner: RecordingDriver::new(),
+            space: (1280, 720),
+        };
+        let mut setup = Setup::new(shifted(&recorded, 37, -12, 99));
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(outcomes(&report), vec![StepOutcome::Executed]);
+        assert!(report.succeeded());
+        assert_eq!(report.healed_skill, None);
+        assert_eq!(model.calls(), 0, "no model calls without healing");
+        assert_eq!(input.inner.performed.len(), 1);
+        let (x, y) = ((p.x + 37) * 2, (p.y - 12) * 2);
+        assert!(
+            near(&input.inner.performed[0], x, y, 2),
+            "{:?}",
+            input.inner.performed
+        );
+    }
+
+    #[tokio::test]
+    async fn types_bound_param_text() {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "name".to_string(),
+            ParamSpec {
+                description: String::new(),
+                default: None,
+            },
+        );
+        let template = Skill {
+            params,
+            ..skill(vec![step(
+                "type the name {{name}}",
+                Action::Type {
+                    text: "Hello {{name}}".into(),
+                },
+            )])
+        };
+        let mut args = BTreeMap::new();
+        args.insert("name".to_string(), "Ada {{x}}".to_string());
+        let bound = template.bind(&args).unwrap();
+        let mut input = RecordingDriver::new();
+        let (run, _) = Setup::new(scene(64, 64, 1)).run(&mut input, &bound).await;
+        assert!(run.result.unwrap().succeeded());
+        assert_eq!(
+            input.performed,
+            vec![Action::Type {
+                text: "Hello Ada {{x}}".into()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn unbound_skill_is_rejected() {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "name".to_string(),
+            ParamSpec {
+                description: String::new(),
+                default: None,
+            },
+        );
+        let template = Skill {
+            params,
+            ..skill(vec![step(
+                "x",
+                Action::Type {
+                    text: "{{name}}".into(),
+                },
+            )])
+        };
+        let mut input = RecordingDriver::new();
+        let (run, _) = Setup::new(scene(64, 64, 1))
+            .run(&mut input, &template)
+            .await;
+        assert!(matches!(run.result, Err(ReplayError::Skill(_))));
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn not_found_without_model_fails_and_clicks_nothing() {
+        let recorded = scene(640, 360, 98765);
+        let s = skill(vec![
+            click_step("press OK", &recorded, Point { x: 320, y: 180 }),
+            step("then type", Action::Type { text: "x".into() }),
+        ]);
+        let mut input = RecordingDriver::new();
+        let (run, _) = Setup::new(scene(640, 360, 1234)).run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(report.steps.len(), 1, "the run stops at the failed step");
+        assert!(matches!(&report.steps[0].2, StepOutcome::Failed(m) if m.contains("not found")));
+        assert!(!report.succeeded());
+        assert!(input.performed.is_empty());
+        assert_eq!(run.seen.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_heal_fails_unless_fallback_is_allowed() {
+        let recorded = scene(640, 360, 98765);
+        let s = skill(vec![click_step(
+            "press OK",
+            &recorded,
+            Point { x: 320, y: 180 },
+        )]);
+        let model = Scripted::new(&[&healed_click(1, 1)]);
+
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1234));
+        setup.model = Some(&model);
+        setup.options.heal = false;
+        let (run, _) = setup.run(&mut input, &s).await;
+        assert!(!run.result.unwrap().succeeded());
+        assert!(input.performed.is_empty());
+        assert_eq!(model.calls(), 0, "--no-heal never calls the model");
+
+        // The current shot is half the recorded size: the fallback point scales.
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(320, 180, 1234));
+        setup.model = Some(&model);
+        setup.options.heal = false;
+        setup.options.allow_fallback = true;
+        let (run, _) = setup.run(&mut input, &s).await;
+        assert!(run.result.unwrap().succeeded());
+        assert_eq!(input.performed, vec![click_at(160, 90)]);
+        assert_eq!(model.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn not_found_heals_with_the_model() {
+        let recorded = scene(640, 360, 98765);
+        let current = scene(640, 360, 1234);
+        let p = Point { x: 320, y: 180 };
+        let s = skill(vec![
+            click_step("press OK", &recorded, p),
+            step("type", Action::Type { text: "hi".into() }),
+        ]);
+        let model = Scripted::new(&[&healed_click(300, 200)]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(current.clone());
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        let healed = StepOutcome::Healed {
+            from: [320, 180],
+            to: [300, 200],
+        };
+        assert_eq!(
+            outcomes(&report),
+            vec![healed.clone(), StepOutcome::Executed]
+        );
+        assert_eq!(run.seen[0], (1, healed));
+        assert_eq!(
+            input.performed,
+            vec![click_at(300, 200), Action::Type { text: "hi".into() }]
+        );
+
+        // One model call, with the intent, the original action and a screenshot.
+        assert_eq!(model.calls(), 1);
+        let req = model.requests.lock().unwrap()[0].clone();
+        assert!(req.system.contains("640x360"));
+        let parts = &req.messages[0].parts;
+        let Part::Text(text) = &parts[0] else {
+            panic!("expected text first")
+        };
+        assert!(text.contains("Intent: \"press OK\""), "{text}");
+        assert!(text.contains("\"x\":320"), "{text}");
+        assert!(text.contains("same type"), "{text}");
+        assert!(matches!(&parts[1], Part::Png(png) if !png.is_empty()));
+
+        let updated = report.healed_skill.expect("healed skill");
+        assert_eq!(updated.steps[0].action, click_at(300, 200));
+        assert_eq!(
+            updated.steps[0].target,
+            Some(make_target(&current, Point { x: 300, y: 200 }).unwrap())
+        );
+        assert_eq!(updated.steps[1], s.steps[1]);
+    }
+
+    #[tokio::test]
+    async fn healing_to_another_action_type_fails() {
+        let recorded = scene(640, 360, 98765);
+        let s = skill(vec![click_step(
+            "press OK",
+            &recorded,
+            Point { x: 320, y: 180 },
+        )]);
+        let model = Scripted::new(&[r#"{"thought":"x","action":{"type":"type","text":"rm -rf"}}"#]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1234));
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert!(matches!(&report.steps[0].2, StepOutcome::Failed(_)));
+        assert_eq!(report.healed_skill, None);
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn healing_that_reports_done_fails() {
+        let recorded = scene(640, 360, 98765);
+        let s = skill(vec![click_step(
+            "press OK",
+            &recorded,
+            Point { x: 320, y: 180 },
+        )]);
+        let model = Scripted::new(&[r#"{"action":{"type":"done","summary":"no OK button"}}"#]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1234));
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        assert!(
+            matches!(&run.result.unwrap().steps[0].2, StepOutcome::Failed(m) if m.contains("absent"))
+        );
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn declined_risky_step_fails_and_stops() {
+        let s = skill(vec![
+            step(
+                "delete the file",
+                Action::Key {
+                    combo: vec![Key::Delete],
+                },
+            ),
+            step("type", Action::Type { text: "x".into() }),
+        ]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(64, 64, 1));
+        setup.answers = vec![false];
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(report.steps.len(), 1);
+        assert!(matches!(&report.steps[0].2, StepOutcome::Failed(_)));
+        assert_eq!(report.steps[0].3, "declined by user");
+        assert!(input.performed.is_empty());
+        assert_eq!(run.asked.len(), 1);
+        // Trusted reason and action first, the skill's text last.
+        let q = &run.asked[0];
+        assert!(q.starts_with("mentions \"delete\""), "{q}");
+        assert!(
+            q.find("action:").unwrap() < q.find("delete the file").unwrap(),
+            "{q}"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_risky_step_runs() {
+        let s = skill(vec![step(
+            "delete the file",
+            Action::Key {
+                combo: vec![Key::Delete],
+            },
+        )]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(64, 64, 1));
+        setup.answers = vec![true];
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert!(report.succeeded());
+        assert_eq!(report.steps[0].3, "confirmed");
+        assert_eq!(input.performed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_step_two_stops_after_step_one() {
+        let s = skill(vec![
+            step("one", Action::Type { text: "a".into() }),
+            step("two", Action::Type { text: "b".into() }),
+        ]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(64, 64, 1));
+        setup.cancel_after = Some(1);
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(input.performed, vec![Action::Type { text: "a".into() }]);
+        assert!(!report.succeeded());
+        assert!(matches!(
+            report.steps.last().unwrap().2,
+            StepOutcome::Skipped(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_match_goes_to_healing() {
+        let mut shot = scene(640, 360, 5);
+        let mut panel = Gray::new(80, 80, vec![235; 80 * 80]).unwrap();
+        paste(&mut panel, &button(), 10, 26);
+        paste(&mut shot, &panel, 100, 60);
+        paste(&mut shot, &panel, 420, 250);
+        let s = skill(vec![click_step(
+            "press the button",
+            &shot,
+            Point { x: 140, y: 100 },
+        )]);
+        let target = s.steps[0].target.as_ref().unwrap();
+        assert!(matches!(locate(&shot, target), Located::Ambiguous { .. }));
+        let model = Scripted::new(&[&healed_click(460, 290)]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(shot);
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(model.calls(), 1);
+        assert_eq!(
+            outcomes(&report),
+            vec![StepOutcome::Healed {
+                from: [140, 100],
+                to: [460, 290]
+            }]
+        );
+        assert_eq!(input.performed, vec![click_at(460, 290)]);
+    }
+
+    #[tokio::test]
+    async fn done_ends_the_run_successfully() {
+        let s = skill(vec![
+            step(
+                "finish",
+                Action::Done {
+                    summary: "ok".into(),
+                },
+            ),
+            step("never", Action::Type { text: "x".into() }),
+        ]);
+        let mut input = RecordingDriver::new();
+        let (run, _) = Setup::new(scene(64, 64, 1)).run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert!(report.succeeded());
+        assert_eq!(report.steps.len(), 1);
+        assert!(input.performed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_thought_is_the_tagged_intent() {
+        let dir = std::env::temp_dir().join(format!("glide-skill-audit-{}", std::process::id()));
+        let s = skill(vec![step(
+            "type hello",
+            Action::Type {
+                text: "hello".into(),
+            },
+        )]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(64, 64, 1));
+        setup.audit = Some(AuditLog::create(&dir).unwrap());
+        let (run, log) = setup.run(&mut input, &s).await;
+        assert!(run.result.unwrap().succeeded());
+        let content = std::fs::read_to_string(log.unwrap().path()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let lines: Vec<serde_json::Value> = content
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["thought"], "[skill] type hello");
+        assert_eq!(lines[0]["decision"], "allowed");
+        assert_eq!(lines[0]["result"], "ok");
+    }
+}
