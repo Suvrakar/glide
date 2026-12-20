@@ -3,7 +3,7 @@
 //!
 //! Element names come from apps and are untrusted (like on-screen text): they
 //! are sanitized and truncated wherever they are shown.
-use crate::ShotMap;
+use crate::{point_to_model, CoordSpace, ShotMap};
 use glide_a11y::{Element, ElementTree};
 use glide_core::{Action, Target};
 use glide_safety::sanitize;
@@ -25,12 +25,24 @@ fn clean(s: &str, max: usize) -> String {
 /// One line per element whose center is inside the screenshot, at most `max`:
 /// `[id] role "name" at (x,y) path=[..]`, coordinates in screenshot pixels.
 pub fn element_lines(tree: &ElementTree, map: &ShotMap, max: usize) -> Vec<String> {
+    element_lines_in(tree, map, max, CoordSpace::Pixels)
+}
+
+/// [`element_lines`] with centers in the model's coordinate `space` (the
+/// same space its system prompt asks for).
+pub fn element_lines_in(
+    tree: &ElementTree,
+    map: &ShotMap,
+    max: usize,
+    space: CoordSpace,
+) -> Vec<String> {
     tree.elements
         .iter()
         .filter_map(|e| map.from_screen(e.bounds.center()).map(|c| (e, c)))
         .take(max)
         .enumerate()
         .map(|(i, (e, c))| {
+            let c = point_to_model(c, space, map.shot_w, map.shot_h);
             format!(
                 "[{}] {} \"{}\" at ({},{}) path={:?}{}",
                 i + 1,
@@ -307,6 +319,19 @@ mod tests {
             name: name.into(),
             path: vec![],
         })
+    }
+
+    #[test]
+    fn normalized_lines_use_0_1000_centers() {
+        let px = element_lines(&tree(), &map(), 60);
+        let lines = element_lines_in(&tree(), &map(), 60, CoordSpace::Normalized1000);
+        assert_eq!(lines.len(), px.len());
+        // (100,65) in the 1280x720 shot: 100*1000/1279 = 78.2, 65*1000/719 = 90.4.
+        assert_eq!(lines[0], "[1] push button \"Save\" at (78,90) path=[0, 1]");
+        assert_eq!(
+            element_lines_in(&tree(), &map(), 60, CoordSpace::Pixels),
+            px
+        );
     }
 
     #[test]

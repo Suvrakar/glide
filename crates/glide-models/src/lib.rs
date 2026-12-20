@@ -58,10 +58,25 @@ pub enum ModelError {
     Config(String),
 }
 
+/// How a model expresses points on a screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoordSpace {
+    /// Integer pixels of the attached screenshot.
+    #[default]
+    Pixels,
+    /// Integers 0-1000 normalized to the screenshot ((0,0) top-left,
+    /// (1000,1000) bottom-right), Gemini's native convention.
+    Normalized1000,
+}
+
 /// A model that turns a request (text + screenshots) into reply text.
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn name(&self) -> &str;
+    /// The coordinate convention this model points in most accurately.
+    fn coord_space(&self) -> CoordSpace {
+        CoordSpace::Pixels
+    }
     async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError>;
 }
 
