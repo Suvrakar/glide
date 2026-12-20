@@ -8,18 +8,21 @@ use glide_models::ModelProvider;
 use glide_safety::{AuditLog, Policy};
 use std::path::PathBuf;
 
-/// The model providers Glide supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The model providers the app lists. `Xai` is xAI Grok through its
+/// OpenAI-compatible API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProviderKind {
     Gemini,
+    Xai,
     Anthropic,
     Openai,
     Ollama,
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 4] = [
+    pub const ALL: [ProviderKind; 5] = [
         ProviderKind::Gemini,
+        ProviderKind::Xai,
         ProviderKind::Anthropic,
         ProviderKind::Openai,
         ProviderKind::Ollama,
@@ -28,18 +31,20 @@ impl ProviderKind {
     pub fn label(self) -> &'static str {
         match self {
             ProviderKind::Gemini => "Google Gemini (free tier)",
+            ProviderKind::Xai => "xAI Grok",
             ProviderKind::Anthropic => "Anthropic Claude",
-            ProviderKind::Openai => "OpenAI-compatible API",
-            ProviderKind::Ollama => "Local Ollama",
+            ProviderKind::Openai => "OpenAI (or another OpenAI-compatible API)",
+            ProviderKind::Ollama => "Local Ollama (no key)",
         }
     }
 
     /// The model a provider starts with; `None` = the user must name one.
     pub fn default_model(self) -> Option<&'static str> {
         match self {
-            ProviderKind::Gemini => Some("gemini-2.5-flash"),
+            ProviderKind::Gemini => Some("gemini-3-flash-preview"),
+            ProviderKind::Xai => Some("grok-4"),
             ProviderKind::Anthropic => Some(glide_models::DEFAULT_CLAUDE_MODEL),
-            ProviderKind::Openai => None,
+            ProviderKind::Openai => Some("gpt-4.1-mini"),
             ProviderKind::Ollama => Some("qwen2.5vl:7b"),
         }
     }
@@ -48,15 +53,35 @@ impl ProviderKind {
     pub fn default_base_url(self) -> &'static str {
         match self {
             ProviderKind::Gemini => glide_models::GEMINI_BASE_URL,
+            ProviderKind::Xai => "https://api.x.ai/v1",
             ProviderKind::Anthropic => "https://api.anthropic.com",
             ProviderKind::Openai => "https://api.openai.com/v1",
             ProviderKind::Ollama => "http://localhost:11434/v1",
         }
     }
 
+    /// Whether the base URL can be changed in the app.
+    pub fn editable_url(self) -> bool {
+        matches!(self, ProviderKind::Openai | ProviderKind::Ollama)
+    }
+
+    /// Where to get a key.
+    pub fn key_url(self) -> Option<&'static str> {
+        match self {
+            ProviderKind::Gemini => Some("https://aistudio.google.com/apikey"),
+            ProviderKind::Xai => Some("https://console.x.ai"),
+            ProviderKind::Anthropic => Some("https://console.anthropic.com"),
+            ProviderKind::Openai => Some("https://platform.openai.com/api-keys"),
+            ProviderKind::Ollama => None,
+        }
+    }
+
     /// A run fails without a key (Claude can fall back to `ant auth login`).
     pub fn needs_key(self) -> bool {
-        matches!(self, ProviderKind::Gemini | ProviderKind::Openai)
+        matches!(
+            self,
+            ProviderKind::Gemini | ProviderKind::Xai | ProviderKind::Openai
+        )
     }
 
     /// Whether the app asks for a key at all.
@@ -73,8 +98,11 @@ pub struct Settings {
     pub model: String,
     /// Empty = the provider's default.
     pub base_url: String,
-    /// `[model] api_key` is set in the config file.
+    /// A saved key would be used for the chosen provider (`[model] api_key`
+    /// or its `[keys]` entry).
     pub has_saved_key: bool,
+    /// Providers with a saved key for their own endpoint (`[keys]`).
+    pub saved_keys: Vec<ProviderKind>,
     /// The key also comes from the environment (e.g. `GLIDE_API_KEY`), which overrides the file.
     pub env_key: bool,
     /// `[gui] a11y`.
@@ -94,6 +122,7 @@ impl Default for Settings {
             model: String::new(),
             base_url: String::new(),
             has_saved_key: false,
+            saved_keys: Vec::new(),
             env_key: false,
             a11y: true,
             max_steps: 30,
@@ -130,9 +159,20 @@ pub struct SettingsUpdate {
     pub model: Option<String>,
     /// `None` = the provider's default.
     pub base_url: Option<String>,
-    pub key: KeyInput,
+    /// Key changes per provider; providers not listed keep theirs.
+    pub keys: Vec<(ProviderKind, KeyInput)>,
     pub a11y: bool,
     pub max_steps: u32,
+}
+
+impl SettingsUpdate {
+    /// What happens to `k`'s key.
+    pub fn key_for(&self, k: ProviderKind) -> &KeyInput {
+        self.keys
+            .iter()
+            .find(|(p, _)| *p == k)
+            .map_or(&KeyInput::Keep, |(_, i)| i)
+    }
 }
 
 /// Whether a run needs a model.
@@ -203,7 +243,7 @@ mod tests {
             provider: ProviderKind::Gemini,
             model: None,
             base_url: None,
-            key: KeyInput::Set("sk-secret".into()),
+            keys: vec![(ProviderKind::Xai, KeyInput::Set("sk-secret".into()))],
             a11y: true,
             max_steps: 5,
         };
@@ -214,13 +254,16 @@ mod tests {
     fn provider_defaults() {
         assert_eq!(
             ProviderKind::Gemini.default_model(),
-            Some("gemini-2.5-flash")
+            Some("gemini-3-flash-preview")
         );
+        assert_eq!(ProviderKind::Xai.default_model(), Some("grok-4"));
+        assert_eq!(ProviderKind::Xai.default_base_url(), "https://api.x.ai/v1");
+        assert!(ProviderKind::Xai.needs_key() && !ProviderKind::Xai.editable_url());
         assert_eq!(
             ProviderKind::Anthropic.default_model(),
             Some("claude-opus-5-5")
         );
-        assert_eq!(ProviderKind::Openai.default_model(), None);
+        assert_eq!(ProviderKind::Openai.default_model(), Some("gpt-4.1-mini"));
         assert_eq!(ProviderKind::Ollama.default_model(), Some("qwen2.5vl:7b"));
         assert!(ProviderKind::Gemini.needs_key() && !ProviderKind::Anthropic.needs_key());
         assert!(!ProviderKind::Ollama.takes_key());

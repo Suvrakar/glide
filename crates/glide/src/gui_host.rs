@@ -8,10 +8,17 @@ use std::path::PathBuf;
 
 pub struct CliHost;
 
-pub fn provider_kind(p: config::Provider) -> ProviderKind {
+/// The app's provider for a config provider and base URL (Grok = OpenAI-
+/// compatible at xAI's URL).
+pub fn provider_kind(p: config::Provider, base_url: Option<&str>) -> ProviderKind {
     match p {
         config::Provider::Gemini => ProviderKind::Gemini,
         config::Provider::Anthropic => ProviderKind::Anthropic,
+        config::Provider::Openai
+            if config::KeyPreset::of(p, base_url) == Some(config::KeyPreset::Xai) =>
+        {
+            ProviderKind::Xai
+        }
         config::Provider::Openai => ProviderKind::Openai,
         config::Provider::Ollama => ProviderKind::Ollama,
     }
@@ -21,30 +28,66 @@ pub fn provider_of(k: ProviderKind) -> config::Provider {
     match k {
         ProviderKind::Gemini => config::Provider::Gemini,
         ProviderKind::Anthropic => config::Provider::Anthropic,
-        ProviderKind::Openai => config::Provider::Openai,
+        ProviderKind::Openai | ProviderKind::Xai => config::Provider::Openai,
         ProviderKind::Ollama => config::Provider::Ollama,
     }
 }
 
-/// The app's settings update as the config writer's update.
-pub fn config_update(u: &SettingsUpdate) -> setup::ConfigUpdate {
-    setup::ConfigUpdate {
-        model: Some(model_update(u)),
-        max_steps: Some(u.max_steps),
-        gui_a11y: Some(u.a11y),
+/// The `[keys]` slot of a provider's own endpoint.
+pub fn key_preset(k: ProviderKind) -> Option<config::KeyPreset> {
+    match k {
+        ProviderKind::Gemini => Some(config::KeyPreset::Gemini),
+        ProviderKind::Xai => Some(config::KeyPreset::Xai),
+        ProviderKind::Anthropic => Some(config::KeyPreset::Anthropic),
+        ProviderKind::Openai => Some(config::KeyPreset::Openai),
+        ProviderKind::Ollama => None,
     }
 }
 
-fn model_update(u: &SettingsUpdate) -> setup::ModelUpdate {
-    setup::ModelUpdate {
-        provider: provider_of(u.provider),
-        model: u.model.clone(),
-        base_url: u.base_url.clone(),
-        api_key: match &u.key {
-            KeyInput::Keep => setup::KeyChange::Keep,
-            KeyInput::Set(k) => setup::KeyChange::Set(k.clone()),
-            KeyInput::Clear => setup::KeyChange::Clear,
-        },
+/// The base URL written for the chosen provider (xAI's is fixed).
+fn base_url_of(u: &SettingsUpdate) -> Option<String> {
+    match u.provider {
+        ProviderKind::Xai => Some(config::XAI_BASE_URL.to_string()),
+        k if k.editable_url() => u.base_url.clone(),
+        _ => None,
+    }
+}
+
+fn key_change(k: &KeyInput) -> setup::KeyChange {
+    match k {
+        KeyInput::Keep => setup::KeyChange::Keep,
+        KeyInput::Set(k) => setup::KeyChange::Set(k.clone()),
+        KeyInput::Clear => setup::KeyChange::Clear,
+    }
+}
+
+/// The app's settings update as the config writer's update. Keys for a
+/// provider's own endpoint go to `[keys]`; a key for the chosen provider at
+/// another URL (e.g. DeepSeek) goes to `[model] api_key`.
+pub fn config_update(u: &SettingsUpdate) -> setup::ConfigUpdate {
+    let provider = provider_of(u.provider);
+    let base_url = base_url_of(u);
+    let custom = config::KeyPreset::of(provider, base_url.as_deref()).is_none();
+    let keys = u
+        .keys
+        .iter()
+        .filter(|(k, _)| !(custom && *k == u.provider))
+        .filter_map(|(k, input)| key_preset(*k).map(|p| (p, key_change(input))))
+        .collect();
+    setup::ConfigUpdate {
+        model: Some(setup::ModelUpdate {
+            provider,
+            model: u.model.clone(),
+            base_url,
+            api_key: if custom {
+                key_change(u.key_for(u.provider))
+            } else {
+                setup::KeyChange::Keep
+            },
+        }),
+        keys,
+        max_steps: Some(u.max_steps),
+        gui_a11y: Some(u.a11y),
     }
 }
 
@@ -55,15 +98,31 @@ pub fn settings_of(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Settings {
     let m = &cfg.model;
-    let saved_key = m.api_key.as_deref().is_some_and(|k| !k.is_empty());
+    let model_key = m.api_key.as_deref().is_some_and(|k| !k.is_empty());
+    let endpoint = config::KeyPreset::of(m.provider, m.base_url.as_deref());
+    let saved_keys: Vec<ProviderKind> = ProviderKind::ALL
+        .into_iter()
+        .filter(|k| {
+            key_preset(*k)
+                .is_some_and(|p| cfg.keys.get(p).is_some() || (model_key && endpoint == Some(p)))
+        })
+        .collect();
+    let saved_key = model_key || endpoint.is_some_and(|p| cfg.keys.get(p).is_some());
+    let kind = provider_kind(m.provider, m.base_url.as_deref());
     let env_set = |v: &str| env(v).is_some_and(|k| !k.is_empty());
     let env_key = env_set("GLIDE_API_KEY")
         || (!saved_key && config::resolve_with(m, env).is_ok_and(|r| r.api_key.is_some()));
     Settings {
-        provider: provider_kind(m.provider),
+        provider: kind,
         model: m.model.clone().unwrap_or_default(),
-        base_url: m.base_url.clone().unwrap_or_default(),
+        // Grok's URL is implied by the provider.
+        base_url: if kind == ProviderKind::Xai {
+            String::new()
+        } else {
+            m.base_url.clone().unwrap_or_default()
+        },
         has_saved_key: saved_key,
+        saved_keys,
         env_key,
         a11y: cfg.gui.a11y,
         max_steps: cfg.safety.max_steps,
@@ -107,8 +166,14 @@ impl Host for CliHost {
     }
 
     fn test_model(&self, u: &SettingsUpdate) -> Result<String, String> {
-        let cfg = config::load(None).map_err(err)?;
-        let m = setup::model_config_after(&cfg.model, &model_update(u));
+        // The settings as they would be saved (in memory only), so the
+        // tested key is exactly the one a run would send to this provider.
+        config::load(None).map_err(err)?;
+        let existing = match config::default_config_path() {
+            Some(p) if p.exists() => std::fs::read_to_string(&p).map_err(|e| e.to_string())?,
+            _ => String::new(),
+        };
+        let m = setup::model_config_after(&existing, &config_update(u)).map_err(err)?;
         setup::test_model_blocking(&m).map_err(err)
     }
 
@@ -284,46 +349,160 @@ mod tests {
     fn provider_mapping_round_trips_and_defaults_agree() {
         for k in ProviderKind::ALL {
             let p = provider_of(k);
-            assert_eq!(provider_kind(p), k);
-            assert_eq!(k.default_model(), setup::default_model(p), "{k:?}");
+            let url = (k == ProviderKind::Xai).then_some(config::XAI_BASE_URL);
+            assert_eq!(provider_kind(p, url), k);
+            assert_eq!(k.default_model(), setup::default_model_at(p, url), "{k:?}");
+            assert_eq!(
+                key_preset(k),
+                config::KeyPreset::of(p, url),
+                "{k:?}: the app's key slot is the endpoint's"
+            );
         }
     }
 
     #[test]
     fn settings_never_carry_the_key() {
-        let cfg: config::Config = toml::from_str(
-            "[model]\nprovider = \"gemini\"\nmodel = \"g\"\napi_key = \"sk-secret\"\n[gui]\na11y = false\n[safety]\nmax_steps = 9\n",
+        let cfg = config::parse(
+            "[model]\nprovider = \"gemini\"\nmodel = \"g\"\napi_key = \"sk-secret\"\n[gui]\na11y = false\n[safety]\nmax_steps = 9\n[keys]\nxai = \"xai-secret\"\n",
         )
         .unwrap();
         let s = settings_of(&cfg, None, &|_| None);
         assert!(!format!("{s:?}").contains("sk-secret"));
+        assert!(!format!("{s:?}").contains("xai-secret"));
+        assert_eq!(s.saved_keys, vec![ProviderKind::Gemini, ProviderKind::Xai]);
         assert!(s.has_saved_key && !s.env_key && !s.a11y);
         assert_eq!((s.provider, s.max_steps), (ProviderKind::Gemini, 9));
         let env = settings_of(&cfg, None, &|v| (v == "GLIDE_API_KEY").then(|| "x".into()));
         assert!(env.env_key);
         let mut nokey = cfg.clone();
         nokey.model.api_key = None;
+        nokey.keys = config::KeysConfig::default();
+        nokey.model.keys = nokey.keys.clone();
         let s = settings_of(&nokey, None, &|v| {
             (v == "GEMINI_API_KEY").then(|| "x".into())
         });
         assert!(s.env_key && !s.has_saved_key);
     }
 
-    #[test]
-    fn update_maps_to_the_config_writer() {
-        let u = SettingsUpdate {
-            provider: ProviderKind::Openai,
-            model: Some("gpt-4o".into()),
-            base_url: Some("https://api.deepseek.com/v1".into()),
-            key: KeyInput::Set("k".into()),
+    fn update(
+        p: ProviderKind,
+        url: Option<&str>,
+        keys: Vec<(ProviderKind, KeyInput)>,
+    ) -> SettingsUpdate {
+        SettingsUpdate {
+            provider: p,
+            model: Some("m".into()),
+            base_url: url.map(String::from),
+            keys,
             a11y: false,
             max_steps: 12,
-        };
-        let text = setup::merge_config("", &config_update(&u)).unwrap();
-        let c: config::Config = toml::from_str(&text).unwrap();
+        }
+    }
+
+    fn saved_after(existing: &str, u: &SettingsUpdate) -> config::Config {
+        config::parse(&setup::merge_config(existing, &config_update(u)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn update_maps_to_the_config_writer() {
+        // A custom OpenAI-compatible URL keeps its key in [model].
+        let c = saved_after(
+            "",
+            &update(
+                ProviderKind::Openai,
+                Some("https://api.deepseek.com/v1"),
+                vec![(ProviderKind::Openai, KeyInput::Set("k".into()))],
+            ),
+        );
         assert_eq!(c.model.provider, config::Provider::Openai);
         assert_eq!(c.model.api_key.as_deref(), Some("k"));
+        assert_eq!(c.keys, config::KeysConfig::default());
         assert_eq!(c.safety.max_steps, 12);
         assert!(!c.gui.a11y);
+    }
+
+    #[test]
+    fn every_provider_keeps_its_own_key() {
+        let all = vec![
+            (ProviderKind::Gemini, KeyInput::Set("k-gemini".into())),
+            (ProviderKind::Xai, KeyInput::Set("k-xai".into())),
+            (ProviderKind::Anthropic, KeyInput::Set("k-anthropic".into())),
+            (ProviderKind::Openai, KeyInput::Set("k-openai".into())),
+        ];
+        let c = saved_after(
+            "[voice]\nmodel = \"tiny\"\n",
+            &update(ProviderKind::Xai, None, all),
+        );
+        assert_eq!(c.model.base_url.as_deref(), Some(config::XAI_BASE_URL));
+        assert_eq!(c.model.api_key, None);
+        assert_eq!(c.voice.model, "tiny", "other sections kept");
+        let key = |c: &config::Config| config::resolve_with(&c.model, &|_| None).unwrap().api_key;
+        assert_eq!(key(&c).as_deref(), Some("k-xai"));
+        let text = setup::merge_config(
+            "[voice]\nmodel = \"tiny\"\n",
+            &config_update(&update(
+                ProviderKind::Xai,
+                None,
+                vec![
+                    (ProviderKind::Gemini, KeyInput::Set("k-gemini".into())),
+                    (ProviderKind::Xai, KeyInput::Set("k-xai".into())),
+                    (ProviderKind::Openai, KeyInput::Set("k-openai".into())),
+                ],
+            )),
+        )
+        .unwrap();
+        // Switch provider with no new keys: each provider gets only its own.
+        let model = |p: ProviderKind| {
+            let mut u = update(p, None, vec![]);
+            u.model = Some("m".into());
+            saved_after(&text, &u)
+        };
+        assert_eq!(
+            key(&model(ProviderKind::Openai)).as_deref(),
+            Some("k-openai")
+        );
+        assert_eq!(key(&model(ProviderKind::Xai)).as_deref(), Some("k-xai"));
+        assert_eq!(
+            key(&model(ProviderKind::Gemini)).as_deref(),
+            Some("k-gemini")
+        );
+        assert_eq!(key(&model(ProviderKind::Anthropic)), None);
+        // Removing one key leaves the others.
+        let c = saved_after(
+            &text,
+            &update(
+                ProviderKind::Gemini,
+                None,
+                vec![(ProviderKind::Xai, KeyInput::Clear)],
+            ),
+        );
+        assert_eq!(c.keys.xai, None);
+        assert_eq!(c.keys.openai.as_deref(), Some("k-openai"));
+        let s = settings_of(&c, None, &|_| None);
+        assert_eq!(s.provider, ProviderKind::Gemini);
+        assert_eq!(
+            s.saved_keys,
+            vec![ProviderKind::Gemini, ProviderKind::Openai]
+        );
+    }
+
+    #[test]
+    fn grok_settings_round_trip() {
+        let c = config::parse(
+            "[model]\nprovider = \"openai\"\nmodel = \"grok-4\"\nbase_url = \"https://api.x.ai/v1\"\n[keys]\nxai = \"x\"\n",
+        )
+        .unwrap();
+        let s = settings_of(&c, None, &|_| None);
+        assert_eq!(s.provider, ProviderKind::Xai);
+        assert_eq!(s.base_url, "");
+        assert!(s.has_saved_key);
+        // An OPENAI_API_KEY in the environment is not used for Grok.
+        let mut nokey = c.clone();
+        nokey.keys = config::KeysConfig::default();
+        nokey.model.keys = nokey.keys.clone();
+        let s = settings_of(&nokey, None, &|v| {
+            (v == "OPENAI_API_KEY").then(|| "o".into())
+        });
+        assert!(!s.env_key && !s.has_saved_key);
     }
 }

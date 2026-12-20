@@ -2,17 +2,29 @@
 //! desktop app: `[model]` (and a few app settings) are merged into the config
 //! file with comments and other sections kept, and the file is written
 //! owner-only (0600 on Unix). The API key is never printed.
-use crate::config::{self, ModelConfig, Provider};
+use crate::config::{self, KeyPreset, ModelConfig, Provider};
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::Path;
 
 /// The model each provider starts with; `None` = the user must name one.
 pub fn default_model(p: Provider) -> Option<&'static str> {
     match p {
-        Provider::Gemini => Some("gemini-2.5-flash"),
+        Provider::Gemini => Some("gemini-3-flash-preview"),
         Provider::Anthropic => Some(glide_models::DEFAULT_CLAUDE_MODEL),
-        Provider::Openai => None,
+        Provider::Openai => Some("gpt-4.1-mini"),
         Provider::Ollama => Some("qwen2.5vl:7b"),
+    }
+}
+
+/// The default model of xAI Grok (OpenAI-compatible, at [`config::XAI_BASE_URL`]).
+pub const GROK_MODEL: &str = "grok-4";
+
+/// The default model for a provider at a base URL (Grok for xAI's URL).
+pub fn default_model_at(p: Provider, base_url: Option<&str>) -> Option<&'static str> {
+    if KeyPreset::of(p, base_url) == Some(KeyPreset::Xai) {
+        Some(GROK_MODEL)
+    } else {
+        default_model(p)
     }
 }
 
@@ -67,7 +79,11 @@ pub struct ModelUpdate {
 /// Everything `glide setup` / the app's Settings may change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigUpdate {
+    /// `[model]`. A key for a provider's own endpoint (see [`KeyPreset`]) is
+    /// stored in `[keys]`, so it survives switching provider.
     pub model: Option<ModelUpdate>,
+    /// `[keys]` changes, applied after `model`.
+    pub keys: Vec<(KeyPreset, KeyChange)>,
     /// `[safety] max_steps`.
     pub max_steps: Option<u32>,
     /// `[gui] a11y`.
@@ -94,6 +110,28 @@ pub fn merge_config(existing: &str, u: &ConfigUpdate) -> Result<String> {
         doc[name]
             .as_table_mut()
             .ok_or_else(|| anyhow!("[{name}] in the config file is not a table"))
+    }
+    fn has_key(doc: &DocumentMut, p: KeyPreset) -> bool {
+        non_empty(
+            doc.get("keys")
+                .and_then(|k| k.get(p.name()))
+                .and_then(|i| i.as_str()),
+        )
+        .is_some()
+    }
+    fn set_key(doc: &mut DocumentMut, p: KeyPreset, change: &KeyChange) -> Result<()> {
+        match change {
+            KeyChange::Set(k) if !k.trim().is_empty() => {
+                table(doc, "keys")?.insert(p.name(), value(k.trim()));
+            }
+            KeyChange::Keep | KeyChange::Set(_) => {}
+            KeyChange::Clear => {
+                if doc.contains_key("keys") {
+                    table(doc, "keys")?.remove(p.name());
+                }
+            }
+        }
+        Ok(())
     }
 
     if let Some(m) = &u.model {
@@ -123,19 +161,40 @@ pub fn merge_config(existing: &str, u: &ConfigUpdate) -> Result<String> {
             }
         }
         let same_endpoint = old_provider == provider_name(m.provider) && old_url == new_url;
-        match &m.api_key {
-            KeyChange::Set(k) if !k.trim().is_empty() => {
-                t.insert("api_key", value(k.trim()));
-            }
-            KeyChange::Keep if same_endpoint => {}
-            _ => {
-                t.remove("api_key");
-            }
-        }
+        let old_key = non_empty(t.get("api_key").and_then(|i| i.as_str())).map(str::to_string);
         // The offline preset only allows a local Ollama.
         if m.provider != Provider::Ollama {
             t.remove("preset");
         }
+        match KeyPreset::of(m.provider, new_url.as_deref()) {
+            // The provider's own endpoint: the key lives in [keys].
+            Some(preset) => {
+                t.remove("api_key");
+                let change = match &m.api_key {
+                    KeyChange::Set(k) if !k.trim().is_empty() => KeyChange::Set(k.clone()),
+                    KeyChange::Clear => KeyChange::Clear,
+                    // An old [model] key for this same endpoint moves to [keys]
+                    // unless one is already saved there.
+                    _ => match old_key {
+                        Some(k) if same_endpoint && !has_key(&doc, preset) => KeyChange::Set(k),
+                        _ => KeyChange::Keep,
+                    },
+                };
+                set_key(&mut doc, preset, &change)?;
+            }
+            None => match &m.api_key {
+                KeyChange::Set(k) if !k.trim().is_empty() => {
+                    t.insert("api_key", value(k.trim()));
+                }
+                KeyChange::Keep if same_endpoint => {}
+                _ => {
+                    t.remove("api_key");
+                }
+            },
+        }
+    }
+    for (preset, change) in &u.keys {
+        set_key(&mut doc, *preset, change)?;
     }
     if let Some(n) = u.max_steps {
         table(&mut doc, "safety")?.insert("max_steps", value(i64::from(n)));
@@ -145,7 +204,7 @@ pub fn merge_config(existing: &str, u: &ConfigUpdate) -> Result<String> {
     }
     let text = doc.to_string();
     // The result must still load as a Glide config.
-    toml::from_str::<config::Config>(&text).context("internal: merged config does not parse")?;
+    config::parse(&text).context("internal: merged config does not parse")?;
     Ok(text)
 }
 
@@ -209,28 +268,13 @@ pub fn save_config(path: &Path, u: &ConfigUpdate) -> Result<()> {
     write_private(path, &text)
 }
 
-/// The `[model]` settings a test or run would use after applying `m` to the
-/// saved settings `old` (the same key rule as [`merge_config`]).
-pub fn model_config_after(old: &ModelConfig, m: &ModelUpdate) -> ModelConfig {
-    let new_url = non_empty(m.base_url.as_deref()).map(str::to_string);
-    let old_url = non_empty(old.base_url.as_deref()).map(str::to_string);
-    let same = old.provider == m.provider && old_url == new_url;
-    let api_key = match &m.api_key {
-        KeyChange::Set(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
-        KeyChange::Keep if same => old.api_key.clone().filter(|k| !k.is_empty()),
-        _ => None,
-    };
-    ModelConfig {
-        provider: m.provider,
-        model: non_empty(m.model.as_deref()).map(str::to_string),
-        base_url: new_url,
-        api_key,
-        preset: if m.provider == Provider::Ollama {
-            old.preset
-        } else {
-            None
-        },
-    }
+/// The `[model]` settings (with `[keys]`) a test or run would use after
+/// saving `u` over the config text `existing`: the writer's own rules.
+pub fn model_config_after(existing: &str, u: &ConfigUpdate) -> Result<ModelConfig> {
+    let text = merge_config(existing, u)?;
+    Ok(config::parse(&text)
+        .context("internal: merged config does not parse")?
+        .model)
 }
 
 /// Sends one tiny request to check a model and key.
@@ -254,7 +298,9 @@ impl KeyTester for RealTester {
 /// code and from the app). Errors never contain the key.
 pub fn test_model_blocking(m: &ModelConfig) -> Result<String> {
     let m = m.clone();
-    let key = m.api_key.clone().filter(|k| !k.is_empty());
+    let key = config::resolve_with(&m, &|_| None)
+        .ok()
+        .and_then(|r| r.api_key);
     let joined = std::thread::spawn(move || -> Result<String> {
         let prepared = config::prepare_model_with(&m, false, &|_| None)?;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -339,42 +385,70 @@ fn is_http_url(s: &str) -> bool {
     (l.starts_with("http://") || l.starts_with("https://")) && l.len() > "https://".len()
 }
 
-fn ask_provider(p: &mut dyn Prompter, current: Provider) -> Result<Provider> {
-    let choices = [
-        (
-            Provider::Gemini,
-            "Google Gemini (free tier available; key from https://aistudio.google.com/apikey)",
-        ),
-        (Provider::Anthropic, "Anthropic Claude"),
-        (
-            Provider::Openai,
-            "OpenAI or any OpenAI-compatible API (DeepSeek, OpenRouter, LM Studio, vLLM)",
-        ),
-        (
-            Provider::Ollama,
-            "Local Ollama (free, private; needs a GPU to be fast)",
-        ),
-    ];
+/// One entry of the wizard's provider list.
+struct Choice {
+    provider: Provider,
+    /// A fixed base URL (xAI); `None` = the provider's own default (asked
+    /// for OpenAI-compatible and Ollama).
+    fixed_url: Option<&'static str>,
+    label: &'static str,
+}
+
+const CHOICES: [Choice; 5] = [
+    Choice {
+        provider: Provider::Gemini,
+        fixed_url: None,
+        label: "Google Gemini (free tier available; key from https://aistudio.google.com/apikey)",
+    },
+    Choice {
+        provider: Provider::Openai,
+        fixed_url: Some(config::XAI_BASE_URL),
+        label: "xAI Grok (key from https://console.x.ai)",
+    },
+    Choice {
+        provider: Provider::Anthropic,
+        fixed_url: None,
+        label: "Anthropic Claude",
+    },
+    Choice {
+        provider: Provider::Openai,
+        fixed_url: None,
+        label: "OpenAI or any OpenAI-compatible API (DeepSeek, OpenRouter, LM Studio, vLLM)",
+    },
+    Choice {
+        provider: Provider::Ollama,
+        fixed_url: None,
+        label: "Local Ollama (free, private; needs a GPU to be fast)",
+    },
+];
+
+fn ask_provider(p: &mut dyn Prompter, current: &ModelConfig) -> Result<&'static Choice> {
     p.say("Which AI model provider?");
-    for (i, (_, label)) in choices.iter().enumerate() {
-        p.say(&format!("  {}) {label}", i + 1));
+    for (i, c) in CHOICES.iter().enumerate() {
+        p.say(&format!("  {}) {}", i + 1, c.label));
     }
-    let default = choices.iter().position(|(c, _)| *c == current).unwrap_or(0) + 1;
+    let xai = KeyPreset::of(current.provider, current.base_url.as_deref()) == Some(KeyPreset::Xai);
+    let default = CHOICES
+        .iter()
+        .position(|c| c.provider == current.provider && c.fixed_url.is_some() == xai)
+        .unwrap_or(0)
+        + 1;
+    let n_choices = CHOICES.len();
     for _ in 0..5 {
-        let a = p.line(&format!("Choose 1-4 [{default}]: "))?;
+        let a = p.line(&format!("Choose 1-{n_choices} [{default}]: "))?;
         let a = a.trim();
         let n = if a.is_empty() {
             default
         } else {
             match a.parse::<usize>() {
-                Ok(n) if (1..=4).contains(&n) => n,
+                Ok(n) if (1..=n_choices).contains(&n) => n,
                 _ => {
-                    p.say("Please type a number from 1 to 4.");
+                    p.say(&format!("Please type a number from 1 to {n_choices}."));
                     continue;
                 }
             }
         };
-        return Ok(choices[n - 1].0);
+        return Ok(&CHOICES[n - 1]);
     }
     bail!("no provider chosen")
 }
@@ -398,18 +472,23 @@ pub fn run_setup(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(anyhow!(e).context(format!("reading {}", path.display()))),
     };
-    let old: config::Config = toml::from_str(&existing)
+    let old: config::Config = config::parse(&existing)
         .with_context(|| format!("parsing {}; fix or remove it first", path.display()))?;
     p.say(&format!(
         "Glide setup: choose the AI model Glide uses.\nSettings are saved to {} (owner-only).",
         path.display()
     ));
 
-    let provider = ask_provider(p, old.model.provider)?;
-    let same_provider = old.model.provider == provider;
+    let choice = ask_provider(p, &old.model)?;
+    let provider = choice.provider;
+    let old_url = non_empty(old.model.base_url.as_deref()).map(str::to_string);
+    let old_xai = KeyPreset::of(old.model.provider, old_url.as_deref()) == Some(KeyPreset::Xai);
+    let same_provider = old.model.provider == provider && old_xai == choice.fixed_url.is_some();
 
-    let base_url = match default_base_url(provider) {
-        Some(d) => {
+    let base_url = match (choice.fixed_url, default_base_url(provider)) {
+        (Some(fixed), _) => Some(fixed.to_string()),
+        (None, None) => None,
+        (None, Some(d)) => {
             let current = old
                 .model
                 .base_url
@@ -436,7 +515,6 @@ pub fn run_setup(
             // The built-in default is written as "not set", so it follows Glide's default.
             (url != d).then_some(url)
         }
-        None => None,
     };
 
     if provider == Provider::Ollama {
@@ -447,7 +525,10 @@ pub fn run_setup(
         .model
         .clone()
         .filter(|m| same_provider && !m.trim().is_empty());
-    let model = match (current_model.as_deref(), default_model(provider)) {
+    let model = match (
+        current_model.as_deref(),
+        default_model_at(provider, base_url.as_deref()),
+    ) {
         (Some(d), _) | (None, Some(d)) => ask_with_default(p, "Model", d)?,
         (None, None) => {
             let mut m = String::new();
@@ -468,10 +549,11 @@ pub fn run_setup(
         }
     };
 
-    let old_url = non_empty(old.model.base_url.as_deref()).map(str::to_string);
-    let has_saved_key = same_provider
+    let old_model_key = old.model.provider == provider
         && old_url == base_url
         && old.model.api_key.as_deref().is_some_and(|k| !k.is_empty());
+    let has_saved_key = old_model_key
+        || KeyPreset::of(provider, base_url.as_deref()).is_some_and(|k| old.keys.get(k).is_some());
     let api_key = if provider == Provider::Ollama {
         KeyChange::Keep
     } else {
@@ -509,14 +591,21 @@ pub fn run_setup(
         base_url,
         api_key,
     };
-    let candidate = model_config_after(&old.model, &update);
+    let cu = ConfigUpdate {
+        model: Some(update),
+        ..ConfigUpdate::default()
+    };
+    let candidate = model_config_after(&existing, &cu)?;
     p.say("Testing the model with one short text request…");
+    let test_key = config::resolve_with(&candidate, &|_| None)
+        .ok()
+        .and_then(|r| r.api_key);
     match tester.test(&candidate) {
         Ok(reply) => p.say(&format!("OK: the model replied \"{reply}\".")),
         Err(e) => {
             p.say(&format!(
                 "Test failed: {}",
-                scrub(&format!("{e:#}"), candidate.api_key.as_deref())
+                scrub(&format!("{e:#}"), test_key.as_deref())
             ));
             let a = p.line("Save these settings anyway? [y/N]: ")?;
             if !is_yes(&a) {
@@ -525,13 +614,7 @@ pub fn run_setup(
             }
         }
     }
-    save_config(
-        path,
-        &ConfigUpdate {
-            model: Some(update),
-            ..ConfigUpdate::default()
-        },
-    )?;
+    save_config(path, &cu)?;
     p.say(&format!("Saved to {}.", path.display()));
     if env_key_set {
         p.say("Note: GLIDE_API_KEY is set in your environment and overrides the saved key.");
@@ -562,10 +645,21 @@ mod tests {
 
     #[test]
     fn defaults_per_provider() {
-        assert_eq!(default_model(Provider::Gemini), Some("gemini-2.5-flash"));
+        assert_eq!(
+            default_model(Provider::Gemini),
+            Some("gemini-3-flash-preview")
+        );
         assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
-        assert_eq!(default_model(Provider::Openai), None);
+        assert_eq!(default_model(Provider::Openai), Some("gpt-4.1-mini"));
         assert_eq!(default_model(Provider::Ollama), Some("qwen2.5vl:7b"));
+        assert_eq!(
+            default_model_at(Provider::Openai, Some(config::XAI_BASE_URL)),
+            Some("grok-4")
+        );
+        assert_eq!(
+            default_model_at(Provider::Openai, None),
+            Some("gpt-4.1-mini")
+        );
     }
 
     #[test]
@@ -580,10 +674,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let c: config::Config = toml::from_str(&t).unwrap();
+        let c = config::parse(&t).unwrap();
         assert_eq!(c.model.provider, Provider::Gemini);
         assert_eq!(c.model.model.as_deref(), Some("gemini-2.5-flash"));
-        assert_eq!(c.model.api_key.as_deref(), Some("k1"));
+        assert_eq!(c.model.api_key, None, "the key goes to [keys]");
+        assert_eq!(c.keys.gemini.as_deref(), Some("k1"));
         assert_eq!(c.model.base_url, None);
     }
 
@@ -660,6 +755,7 @@ mod tests {
                 model: None,
                 max_steps: Some(12),
                 gui_a11y: Some(false),
+                ..ConfigUpdate::default()
             },
         )
         .unwrap();
@@ -733,25 +829,93 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    fn resolved_key(m: &ModelConfig) -> Option<String> {
+        config::resolve_with(m, &|_| None).unwrap().api_key
+    }
+
     #[test]
     fn model_config_after_applies_key_rule() {
-        let old = ModelConfig {
-            provider: Provider::Gemini,
-            model: Some("a".into()),
-            api_key: Some("old".into()),
-            ..ModelConfig::default()
-        };
-        let mut m = ModelUpdate {
-            provider: Provider::Gemini,
-            model: Some("b".into()),
-            base_url: None,
-            api_key: KeyChange::Keep,
-        };
-        assert_eq!(model_config_after(&old, &m).api_key.as_deref(), Some("old"));
-        m.provider = Provider::Openai;
-        assert_eq!(model_config_after(&old, &m).api_key, None);
-        m.api_key = KeyChange::Set(" new ".into());
-        assert_eq!(model_config_after(&old, &m).api_key.as_deref(), Some("new"));
+        let old = "[model]\nprovider = \"gemini\"\nmodel = \"a\"\napi_key = \"old\"\n";
+        let m = |p: Provider, url: Option<&str>, k: KeyChange| mu(p, "b", url, k);
+        let after = model_config_after(old, &m(Provider::Gemini, None, KeyChange::Keep)).unwrap();
+        assert_eq!(resolved_key(&after).as_deref(), Some("old"));
+        let after = model_config_after(old, &m(Provider::Openai, None, KeyChange::Keep)).unwrap();
+        assert_eq!(resolved_key(&after), None);
+        let after = model_config_after(
+            old,
+            &m(Provider::Openai, None, KeyChange::Set(" new ".into())),
+        )
+        .unwrap();
+        assert_eq!(resolved_key(&after).as_deref(), Some("new"));
+        let deepseek = Some("https://api.deepseek.com/v1");
+        let after = model_config_after(
+            old,
+            &m(Provider::Openai, deepseek, KeyChange::Set("ds".into())),
+        )
+        .unwrap();
+        assert_eq!(
+            after.api_key.as_deref(),
+            Some("ds"),
+            "other hosts: [model] api_key"
+        );
+    }
+
+    #[test]
+    fn keys_survive_switching_provider() {
+        let old = "[model]\nprovider = \"gemini\"\nmodel = \"g\"\napi_key = \"k-gemini\"\n";
+        // Saving Gemini moves its [model] key to [keys].
+        let t = merge_config(old, &mu(Provider::Gemini, "g", None, KeyChange::Keep)).unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(
+            (c.model.api_key, c.keys.gemini.as_deref()),
+            (None, Some("k-gemini"))
+        );
+        // Switch to Grok with its own key: the Gemini key stays.
+        let t = merge_config(
+            &t,
+            &mu(
+                Provider::Openai,
+                "grok-4",
+                Some(config::XAI_BASE_URL),
+                KeyChange::Set("k-xai".into()),
+            ),
+        )
+        .unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(c.keys.gemini.as_deref(), Some("k-gemini"));
+        assert_eq!(c.keys.xai.as_deref(), Some("k-xai"));
+        assert_eq!(resolved_key(&c.model).as_deref(), Some("k-xai"));
+        // Switch to OpenAI: no key of its own, and never the xAI one.
+        let t = merge_config(
+            &t,
+            &mu(Provider::Openai, "gpt-4.1-mini", None, KeyChange::Keep),
+        )
+        .unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(resolved_key(&c.model), None);
+        // And back to Gemini: its key is still there.
+        let t = merge_config(&t, &mu(Provider::Gemini, "g", None, KeyChange::Keep)).unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(resolved_key(&c.model).as_deref(), Some("k-gemini"));
+        // [keys] edits on their own; other sections untouched.
+        let t = merge_config(
+            &format!("{t}\n[voice]\nmodel = \"tiny\"\n"),
+            &ConfigUpdate {
+                keys: vec![
+                    (KeyPreset::Openai, KeyChange::Set("k-openai".into())),
+                    (KeyPreset::Xai, KeyChange::Clear),
+                    (KeyPreset::Anthropic, KeyChange::Keep),
+                ],
+                ..ConfigUpdate::default()
+            },
+        )
+        .unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(c.keys.openai.as_deref(), Some("k-openai"));
+        assert_eq!(c.keys.xai, None);
+        assert_eq!(c.keys.gemini.as_deref(), Some("k-gemini"));
+        assert_eq!(c.voice.model, "tiny");
+        assert!(!format!("{c:?}").contains("k-openai"));
     }
 
     struct Script {
@@ -804,7 +968,7 @@ mod tests {
             } else {
                 Err(anyhow!(
                     "API error 400: key {} invalid",
-                    m.api_key.clone().unwrap_or_default()
+                    resolved_key(m).unwrap_or_default()
                 ))
             }
         }
@@ -829,10 +993,10 @@ mod tests {
         );
         let c = config::load(Some(&p)).unwrap();
         assert_eq!(c.model.provider, Provider::Gemini);
-        assert_eq!(c.model.model.as_deref(), Some("gemini-2.5-flash"));
-        assert_eq!(c.model.api_key.as_deref(), Some("AIza-secret-key"));
+        assert_eq!(c.model.model.as_deref(), Some("gemini-3-flash-preview"));
+        assert_eq!(c.keys.gemini.as_deref(), Some("AIza-secret-key"));
         assert_eq!(
-            t.seen.borrow()[0].api_key.as_deref(),
+            resolved_key(&t.seen.borrow()[0]).as_deref(),
             Some("AIza-secret-key")
         );
         assert!(!s.all_output().contains("AIza-secret-key"));
@@ -849,7 +1013,7 @@ mod tests {
     fn wizard_failed_test_asks_and_never_echoes_key() {
         let d = tmpdir("wiz-fail");
         let p = d.join("config.toml");
-        let mut s = Script::new(&["3", "", "gpt-4o", "n"], &["sk-very-secret"]);
+        let mut s = Script::new(&["4", "", "gpt-4o", "n"], &["sk-very-secret"]);
         let t = tester(false);
         assert_eq!(
             run_setup(&p, &mut s, &t, false).unwrap(),
@@ -861,7 +1025,7 @@ mod tests {
         assert!(!out.contains("sk-very-secret"), "{out}");
         // Saving anyway writes the file.
         let mut s = Script::new(
-            &["3", "https://api.deepseek.com/v1", "deepseek-vl", "y"],
+            &["4", "https://api.deepseek.com/v1", "deepseek-vl", "y"],
             &["sk-2"],
         );
         assert_eq!(
@@ -884,7 +1048,7 @@ mod tests {
         let p = d.join("config.toml");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(&p, "# hi\n[safety]\nmax_steps = 4\n").unwrap();
-        let mut s = Script::new(&["4", "", "qwen2.5vl:3b"], &[]);
+        let mut s = Script::new(&["5", "", "qwen2.5vl:3b"], &[]);
         assert_eq!(
             run_setup(&p, &mut s, &tester(true), false).unwrap(),
             SetupOutcome::Saved
@@ -916,11 +1080,53 @@ mod tests {
             run_setup(&p, &mut s, &t, false).unwrap(),
             SetupOutcome::Saved
         );
-        assert_eq!(t.seen.borrow()[0].api_key.as_deref(), Some("saved"));
+        assert_eq!(resolved_key(&t.seen.borrow()[0]).as_deref(), Some("saved"));
         let c = config::load(Some(&p)).unwrap();
         assert_eq!(c.model.model.as_deref(), Some("m1"));
-        assert_eq!(c.model.api_key.as_deref(), Some("saved"));
+        assert_eq!(c.keys.gemini.as_deref(), Some("saved"), "moved to [keys]");
         assert!(s.all_output().contains("Enter keeps the saved key"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn wizard_grok_uses_the_xai_endpoint_and_its_own_key_slot() {
+        let d = tmpdir("wiz-grok");
+        let p = d.join("config.toml");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&p, "[keys]\ngemini = \"k-gemini\"\n").unwrap();
+        let mut s = Script::new(&["2", ""], &["xai-secret"]);
+        let t = tester(true);
+        assert_eq!(
+            run_setup(&p, &mut s, &t, false).unwrap(),
+            SetupOutcome::Saved
+        );
+        let c = config::load(Some(&p)).unwrap();
+        assert_eq!(c.model.provider, Provider::Openai);
+        assert_eq!(c.model.base_url.as_deref(), Some(config::XAI_BASE_URL));
+        assert_eq!(c.model.model.as_deref(), Some("grok-4"));
+        assert_eq!(c.keys.xai.as_deref(), Some("xai-secret"));
+        assert_eq!(
+            c.keys.gemini.as_deref(),
+            Some("k-gemini"),
+            "other keys kept"
+        );
+        assert!(s.all_output().contains("xAI Grok"));
+        assert!(!s.all_output().contains("xai-secret"));
+        // Run again: Grok is the default choice and Enter keeps its key.
+        let mut s = Script::new(&["", ""], &[""]);
+        assert_eq!(
+            run_setup(&p, &mut s, &t, false).unwrap(),
+            SetupOutcome::Saved
+        );
+        assert!(
+            s.all_output().contains("Choose 1-5 [2]"),
+            "{}",
+            s.all_output()
+        );
+        assert_eq!(
+            config::load(Some(&p)).unwrap().keys.xai.as_deref(),
+            Some("xai-secret")
+        );
         std::fs::remove_dir_all(&d).unwrap();
     }
 

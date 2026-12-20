@@ -553,46 +553,86 @@ impl GlideApp {
     fn settings_form_ui(&mut self, ui: &mut egui::Ui, form: &mut SettingsForm) -> bool {
         let mut saved = false;
         let mut provider = form.provider;
-        egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
-            ui.label("Provider");
-            egui::ComboBox::from_id_salt("provider")
-                .selected_text(provider.label())
-                .show_ui(ui, |ui| {
-                    for p in ProviderKind::ALL {
-                        ui.selectable_value(&mut provider, p, p.label());
+        let mut test_row = None;
+        let testing = self.testing.is_some();
+        ui.strong("AI provider");
+        ui.weak("Keys are saved per provider (owner-only config file) and only ever sent to that provider.");
+        egui::Grid::new("providers")
+            .num_columns(4)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for k in ProviderKind::ALL {
+                    ui.radio_value(&mut provider, k, k.label())
+                        .on_hover_text("Use this provider");
+                    if k.takes_key() {
+                        let usable = form.saved_key_usable_for(k);
+                        let hint = if usable {
+                            "saved (leave empty to keep)"
+                        } else {
+                            "paste your key"
+                        };
+                        if let Some(e) = form.keys.get_mut(&k) {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut e.key)
+                                    .password(true)
+                                    .desired_width(220.0)
+                                    .hint_text(hint),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!testing, egui::Button::new("Test"))
+                                    .on_hover_text("Sends one short text request to this provider only (no screenshot)")
+                                    .clicked()
+                                {
+                                    test_row = Some(k);
+                                }
+                                if usable {
+                                    ui.checkbox(&mut e.clear, "Remove");
+                                }
+                            });
+                        } else {
+                            ui.label("");
+                            ui.label("");
+                        }
+                        match k.key_url() {
+                            Some(url) => {
+                                ui.hyperlink_to("get a key", url);
+                            }
+                            None => {
+                                ui.label("");
+                            }
+                        }
+                    } else {
+                        ui.weak("no key needed");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!testing, egui::Button::new("Test"))
+                                .clicked()
+                            {
+                                test_row = Some(k);
+                            }
+                        });
+                        ui.label("");
                     }
-                });
-            ui.end_row();
-            ui.label("Model");
+                    ui.end_row();
+                }
+            });
+        form.set_provider(provider);
+        ui.add_space(6.0);
+        egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
+            ui.label(format!("Model ({})", form.provider.label()));
             ui.add(
                 egui::TextEdit::singleline(&mut form.model)
                     .hint_text(form.provider.default_model().unwrap_or("required")),
             );
             ui.end_row();
-            ui.label("Base URL");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.base_url)
-                    .hint_text(form.provider.default_base_url()),
-            );
-            ui.end_row();
-            if form.provider.takes_key() {
-                ui.label("API key");
-                let hint = if form.saved_key_usable() {
-                    "saved (leave empty to keep)"
-                } else {
-                    "paste your key"
-                };
+            if form.provider.editable_url() {
+                ui.label("Base URL");
                 ui.add(
-                    egui::TextEdit::singleline(&mut form.key)
-                        .password(true)
-                        .hint_text(hint),
+                    egui::TextEdit::singleline(&mut form.base_url)
+                        .hint_text(form.provider.default_base_url()),
                 );
                 ui.end_row();
-                if form.saved_key_usable() {
-                    ui.label("");
-                    ui.checkbox(&mut form.clear_key, "Remove the saved key");
-                    ui.end_row();
-                }
             }
             ui.label("Accessibility tree");
             ui.checkbox(
@@ -604,35 +644,34 @@ impl GlideApp {
             ui.add(egui::DragValue::new(&mut form.max_steps).range(1..=MAX_STEPS_LIMIT));
             ui.end_row();
         });
-        form.set_provider(provider);
         if form.provider == ProviderKind::Ollama {
             ui.weak("No GPU? Local vision models are very slow on CPU: use qwen2.5vl:3b or a cloud model.");
         }
         if self.settings.as_ref().is_ok_and(|s| s.env_key) {
             ui.weak("Note: an API key from the environment (GLIDE_API_KEY etc.) overrides the saved key.");
         }
-        let testing = self.testing.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!testing, egui::Button::new("Test"))
-                .on_hover_text("Sends one short text request (no screenshot)")
-                .clicked()
-            {
-                match form.validate() {
-                    Ok(u) => {
-                        let (tx, rx) = channel();
-                        let host = self.host.clone();
-                        let notify = self.notify.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(host.test_model(&u));
-                            notify();
-                        });
-                        self.testing = Some(rx);
-                        self.settings_msg = None;
-                    }
-                    Err(e) => self.settings_msg = Some(Err(e)),
+        if let Some(k) = test_row {
+            match form.test_update(k) {
+                Ok(u) => {
+                    let (tx, rx) = channel();
+                    let host = self.host.clone();
+                    let notify = self.notify.clone();
+                    let label = k.label();
+                    std::thread::spawn(move || {
+                        let r = host
+                            .test_model(&u)
+                            .map(|reply| format!("{label}: OK, the model replied \"{reply}\""))
+                            .map_err(|e| format!("{label}: {e}"));
+                        let _ = tx.send(r);
+                        notify();
+                    });
+                    self.testing = Some(rx);
+                    self.settings_msg = None;
                 }
+                Err(e) => self.settings_msg = Some(Err(e)),
             }
+        }
+        ui.horizontal(|ui| {
             if testing {
                 ui.spinner();
             }
@@ -745,8 +784,7 @@ impl eframe::App for GlideApp {
         }
         if let Some(rx) = &self.testing {
             if let Ok(r) = rx.try_recv() {
-                self.settings_msg =
-                    Some(r.map(|reply| format!("OK: the model replied \"{reply}\"")));
+                self.settings_msg = Some(r);
                 self.testing = None;
             }
         }

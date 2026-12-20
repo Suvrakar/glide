@@ -30,6 +30,89 @@ pub struct ModelConfig {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub preset: Option<Preset>,
+    /// A copy of the top-level `[keys]` table (filled in by [`parse`]), so
+    /// resolving a model only needs this struct.
+    #[serde(skip)]
+    pub keys: KeysConfig,
+}
+
+/// The base URL of xAI's OpenAI-compatible API (Grok).
+pub const XAI_BASE_URL: &str = "https://api.x.ai/v1";
+/// Anthropic's API (the default when no base URL is set).
+pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+/// A provider endpoint with its own slot in `[keys]`. A key saved for one
+/// is only ever sent to that endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPreset {
+    Gemini,
+    Anthropic,
+    Openai,
+    Xai,
+}
+
+impl KeyPreset {
+    /// The key's name in `[keys]`.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyPreset::Gemini => "gemini",
+            KeyPreset::Anthropic => "anthropic",
+            KeyPreset::Openai => "openai",
+            KeyPreset::Xai => "xai",
+        }
+    }
+
+    /// The `[keys]` slot for a provider and base URL (`None`/empty = the
+    /// provider's default). `None`: no saved per-provider key applies (Ollama,
+    /// or any other URL).
+    pub fn of(provider: Provider, base_url: Option<&str>) -> Option<KeyPreset> {
+        let url = base_url
+            .map(|u| u.trim().trim_end_matches('/').to_ascii_lowercase())
+            .filter(|u| !u.is_empty());
+        let is = |home: &str| url.as_deref().is_none_or(|u| u == home);
+        match provider {
+            Provider::Gemini if is(GEMINI_BASE_URL) => Some(KeyPreset::Gemini),
+            Provider::Anthropic if is(ANTHROPIC_BASE_URL) => Some(KeyPreset::Anthropic),
+            Provider::Openai if is(OPENAI_BASE_URL) => Some(KeyPreset::Openai),
+            Provider::Openai if url.as_deref() == Some(XAI_BASE_URL) => Some(KeyPreset::Xai),
+            _ => None,
+        }
+    }
+}
+
+/// `[keys]`: one saved API key per provider, so switching provider keeps them.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct KeysConfig {
+    pub gemini: Option<String>,
+    pub anthropic: Option<String>,
+    pub openai: Option<String>,
+    pub xai: Option<String>,
+}
+
+impl KeysConfig {
+    /// The saved key for `p`, if any (empty counts as none).
+    pub fn get(&self, p: KeyPreset) -> Option<&str> {
+        match p {
+            KeyPreset::Gemini => &self.gemini,
+            KeyPreset::Anthropic => &self.anthropic,
+            KeyPreset::Openai => &self.openai,
+            KeyPreset::Xai => &self.xai,
+        }
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+    }
+}
+
+impl std::fmt::Debug for KeysConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeysConfig")
+            .field("gemini", &format_args!("{}", redacted(&self.gemini)))
+            .field("anthropic", &format_args!("{}", redacted(&self.anthropic)))
+            .field("openai", &format_args!("{}", redacted(&self.openai)))
+            .field("xai", &format_args!("{}", redacted(&self.xai)))
+            .finish()
+    }
 }
 
 /// `[voice]`: local speech-to-text for `glide listen`.
@@ -101,6 +184,14 @@ pub struct Config {
     pub voice: VoiceConfig,
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub gui: GuiConfig,
+    pub keys: KeysConfig,
+}
+
+/// Parses config.toml text; `[keys]` is also made available as `model.keys`.
+pub fn parse(text: &str) -> std::result::Result<Config, toml::de::Error> {
+    let mut cfg: Config = toml::from_str(text)?;
+    cfg.model.keys = cfg.keys.clone();
+    Ok(cfg)
 }
 
 #[derive(Clone, PartialEq)]
@@ -127,6 +218,7 @@ impl std::fmt::Debug for ModelConfig {
             .field("base_url", &self.base_url)
             .field("api_key", &format_args!("{}", redacted(&self.api_key)))
             .field("preset", &self.preset)
+            .field("keys", &self.keys)
             .finish()
     }
 }
@@ -182,7 +274,7 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     }
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    parse(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -195,10 +287,16 @@ fn real_env(var: &str) -> Option<String> {
 /// deterministic (`prepare_model` passes the real environment).
 pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved> {
     let get = |var: &str| env(var).filter(|k| !k.is_empty());
-    // GLIDE_API_KEY > config api_key > provider env var (only for the provider's own host).
+    // GLIDE_API_KEY > [model] api_key > [keys] for this provider's own
+    // endpoint > provider env var (only for the provider's own host).
     let key = |provider_env: Option<(&str, &str)>, base_url: &str| {
         get("GLIDE_API_KEY")
             .or_else(|| cfg.api_key.clone().filter(|k| !k.is_empty()))
+            .or_else(|| {
+                KeyPreset::of(cfg.provider, Some(base_url))
+                    .and_then(|p| cfg.keys.get(p))
+                    .map(|k| k.trim().to_string())
+            })
             .or_else(|| match provider_env {
                 Some((var, home)) if base_url.trim_end_matches('/') == home => get(var),
                 _ => None,
@@ -219,13 +317,19 @@ pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> 
                 .unwrap_or_else(|| "http://localhost:11434/v1".into()),
             None,
         ),
-        Provider::Openai => (
-            need_model("openai")?,
-            cfg.base_url
+        Provider::Openai => {
+            let url = cfg
+                .base_url
                 .clone()
-                .unwrap_or_else(|| OPENAI_BASE_URL.into()),
-            Some(("OPENAI_API_KEY", OPENAI_BASE_URL)),
-        ),
+                .unwrap_or_else(|| OPENAI_BASE_URL.into());
+            // XAI_API_KEY only for xAI's own API, OPENAI_API_KEY only for OpenAI's.
+            let env = if KeyPreset::of(Provider::Openai, Some(&url)) == Some(KeyPreset::Xai) {
+                ("XAI_API_KEY", XAI_BASE_URL)
+            } else {
+                ("OPENAI_API_KEY", OPENAI_BASE_URL)
+            };
+            (need_model("openai")?, url, Some(env))
+        }
         // With no key, build_provider falls back to the Anthropic SDK's own
         // credentials (ANTHROPIC_API_KEY / `ant auth login`).
         Provider::Anthropic => (
@@ -414,6 +518,7 @@ mod tests {
             base_url: None,
             api_key: None,
             preset: None,
+            keys: KeysConfig::default(),
         }
     }
 
@@ -678,6 +783,154 @@ mod tests {
         // Multibyte input must not panic.
         m.base_url = Some("htt€://localhost/v1".into());
         assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
+    }
+
+    fn all_keys() -> KeysConfig {
+        KeysConfig {
+            gemini: Some("k-gemini".into()),
+            anthropic: Some("k-anthropic".into()),
+            openai: Some("k-openai".into()),
+            xai: Some("k-xai".into()),
+        }
+    }
+
+    #[test]
+    fn key_presets_match_only_their_own_endpoint() {
+        use KeyPreset as K;
+        assert_eq!(KeyPreset::of(Provider::Gemini, None), Some(K::Gemini));
+        assert_eq!(
+            KeyPreset::of(Provider::Gemini, Some("https://proxy.example")),
+            None
+        );
+        assert_eq!(
+            KeyPreset::of(Provider::Anthropic, Some("")),
+            Some(K::Anthropic)
+        );
+        assert_eq!(
+            KeyPreset::of(Provider::Anthropic, Some("https://api.anthropic.com/")),
+            Some(K::Anthropic)
+        );
+        assert_eq!(KeyPreset::of(Provider::Openai, None), Some(K::Openai));
+        assert_eq!(
+            KeyPreset::of(Provider::Openai, Some("https://API.x.ai/v1/")),
+            Some(K::Xai)
+        );
+        assert_eq!(
+            KeyPreset::of(Provider::Openai, Some("https://api.x.ai.evil.com/v1")),
+            None
+        );
+        assert_eq!(
+            KeyPreset::of(Provider::Openai, Some("https://api.deepseek.com/v1")),
+            None
+        );
+        assert_eq!(KeyPreset::of(Provider::Ollama, None), None);
+        assert_eq!(KeyPreset::of(Provider::Gemini, Some(XAI_BASE_URL)), None);
+    }
+
+    #[test]
+    fn saved_keys_go_only_to_their_own_provider() {
+        let with = |mut m: ModelConfig| {
+            m.keys = all_keys();
+            m
+        };
+        let key = |m: &ModelConfig, e: &dyn Fn(&str) -> Option<String>| {
+            resolve_with(m, e).unwrap().api_key
+        };
+        let none = |_: &str| None;
+        let mut g = with(mc(Provider::Gemini));
+        g.model = Some("g".into());
+        assert_eq!(key(&g, &none).as_deref(), Some("k-gemini"));
+        assert_eq!(
+            key(&with(mc(Provider::Anthropic)), &none).as_deref(),
+            Some("k-anthropic")
+        );
+        assert_eq!(key(&with(openai(None)), &none).as_deref(), Some("k-openai"));
+        assert_eq!(
+            key(&with(openai(Some(OPENAI_BASE_URL))), &none).as_deref(),
+            Some("k-openai")
+        );
+        assert_eq!(
+            key(&with(openai(Some(XAI_BASE_URL))), &none).as_deref(),
+            Some("k-xai"),
+            "the xAI key, never the OpenAI one"
+        );
+        // Other hosts get no saved key at all.
+        assert_eq!(
+            key(&with(openai(Some("https://api.deepseek.com/v1"))), &none),
+            None
+        );
+        let mut proxy = with(mc(Provider::Gemini));
+        proxy.model = Some("g".into());
+        proxy.base_url = Some("https://proxy.example".into());
+        assert_eq!(key(&proxy, &none), None);
+        assert_eq!(key(&with(mc(Provider::Ollama)), &none), None);
+
+        // Only the OpenAI key is saved: xAI doesn't get it, and vice versa.
+        let mut only_openai = openai(Some(XAI_BASE_URL));
+        only_openai.keys.openai = Some("k-openai".into());
+        assert_eq!(key(&only_openai, &none), None);
+        let mut only_xai = openai(None);
+        only_xai.keys.xai = Some("k-xai".into());
+        assert_eq!(key(&only_xai, &none), None);
+    }
+
+    #[test]
+    fn key_resolution_order() {
+        let e = env(&[
+            ("GLIDE_API_KEY", "glide"),
+            ("XAI_API_KEY", "env-xai"),
+            ("OPENAI_API_KEY", "env-openai"),
+        ]);
+        let mut m = openai(Some(XAI_BASE_URL));
+        m.keys = all_keys();
+        m.api_key = Some("cfg".into());
+        assert_eq!(
+            resolve_with(&m, &e).unwrap().api_key.as_deref(),
+            Some("glide")
+        );
+        let no_glide = env(&[("XAI_API_KEY", "env-xai"), ("OPENAI_API_KEY", "env-openai")]);
+        assert_eq!(
+            resolve_with(&m, &no_glide).unwrap().api_key.as_deref(),
+            Some("cfg")
+        );
+        m.api_key = None;
+        assert_eq!(
+            resolve_with(&m, &no_glide).unwrap().api_key.as_deref(),
+            Some("k-xai")
+        );
+        m.keys = KeysConfig::default();
+        assert_eq!(
+            resolve_with(&m, &no_glide).unwrap().api_key.as_deref(),
+            Some("env-xai")
+        );
+        // The provider env vars only go to their own host.
+        let only_openai_env = env(&[("OPENAI_API_KEY", "env-openai")]);
+        assert_eq!(resolve_with(&m, &only_openai_env).unwrap().api_key, None);
+        let only_xai_env = env(&[("XAI_API_KEY", "env-xai")]);
+        assert_eq!(
+            resolve_with(&openai(None), &only_xai_env).unwrap().api_key,
+            None
+        );
+        assert_eq!(
+            resolve_with(&openai(Some("https://api.deepseek.com/v1")), &only_xai_env)
+                .unwrap()
+                .api_key,
+            None
+        );
+    }
+
+    #[test]
+    fn keys_table_parses_and_is_redacted() {
+        let c = parse("[model]\nprovider = \"openai\"\nmodel = \"grok-4\"\nbase_url = \"https://api.x.ai/v1\"\n[keys]\nxai = \"xai-secret\"\ngemini = \"\"\n").unwrap();
+        assert_eq!(c.keys.get(KeyPreset::Xai), Some("xai-secret"));
+        assert_eq!(c.keys.get(KeyPreset::Gemini), None, "empty = none");
+        assert_eq!(c.model.keys, c.keys);
+        assert_eq!(
+            resolve(&c.model).unwrap().api_key.as_deref(),
+            Some("xai-secret")
+        );
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("xai-secret"), "{dbg}");
     }
 
     #[test]
