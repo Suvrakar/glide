@@ -150,7 +150,15 @@ A small window (egui, OpenGL) with three tabs:
 
 Every run is written to the audit log, as with `glide do`.
 
-**The app stays out of the AI's way.** During a real (non-dry) run Glide minimizes its own window before the first screenshot, restores it only to ask you about a risky step (and minimizes again before the step runs) and comes back when the run ends. The task also tells the model "The Glide window is not part of the task." On Wayland, minimizing and restoring depend on the compositor: GNOME minimizes but may not bring a minimized window back to the front on its own; if a run seems stuck, click Glide in the dock or taskbar to answer its question. In a dry run the window stays visible (the model may see it).
+**The app stays out of the AI's way.**
+
+- **Locked during runs:** while a run is going, every control except **Stop** is disabled (tabs, task box, Skills, Settings), so even if the AI sees or clicks Glide's window nothing happens.
+- **Windows, macOS, X11:** before the first screenshot Glide minimizes its window and waits until the system reports it minimized; if it is still visible after 1 s, the run stops ("Glide couldn't hide its window; stopping so the AI doesn't act on it"). For a risky step the window is restored (without taking keyboard focus) and flashes in the taskbar; after your answer it minimizes again before the step runs.
+- **Wayland:** apps can't tell whether they are minimized, so Glide does **not** minimize there and relies on the lock. When a risky step waits, the taskbar/dock asks for attention and a desktop notification says "Glide needs your approval".
+- **Keyboard focus after you answer:** clicking Allow or Deny moves keyboard focus. The step you allowed runs as shown; after that, Glide refuses key presses and typing that aren't aimed at a point and tells the model "Focus may have changed; click the field or window you want first.", until it clicks something.
+- The task also tells the model "The Glide window is not part of the task." In a dry run the window stays visible (the model may see it).
+- `glide gui` takes no `--provider`/`--model` flags: it always uses your config (edit it in Settings). Closing the window stops a run and waits up to 5 s for the current step to finish.
+- **Windows:** `glide` is a console program, so starting `glide gui` from Explorer or a shortcut also opens a console window; keep it open while the app runs.
 
 The app is part of the default build (`cargo feature gui`); `cargo install glide-agent --no-default-features` leaves it out. It loads OpenGL/EGL, Wayland/X11 and xkbcommon at run time, which every Linux desktop has.
 

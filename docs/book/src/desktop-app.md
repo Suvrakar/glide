@@ -33,7 +33,7 @@ Each step shows the model's thought, the action (JSON) and the decision and resu
 
 Risky steps (sending, deleting, paying, Enter, closing apps, ...) pause the run and bring the window back:
 
-- the reason and the action come first; text written by the model or the skill file comes last, in a box marked untrusted;
+- the reason and the action come first; text written by the model or the skill file, and element names reported by the app, come last, in a box marked untrusted;
 - **Deny is the default.** Enter and Escape deny. Keyboard keys never press Allow; Allow needs a mouse click, and is disabled for the first 0.6 s so a stray double-click can't hit it;
 - there is no "allow all" and nothing is ever allowed automatically;
 - pressing **Stop**, closing the window, or the run ending while a question is open counts as Deny.
@@ -48,9 +48,13 @@ Provider, model, base URL, API key (masked; leave empty to keep the saved key; "
 
 ### Glide stays out of its own way
 
-During a real run the app minimizes its window before the first screenshot, restores it only to ask about a risky step (minimizing again, and waiting 0.6 s, before the step runs or the next screenshot is taken), and restores it when the run ends. The task sent to the model also says *"The Glide window is not part of the task."*
-
-**Wayland caveat:** whether a window can minimize or raise itself is up to the compositor. GNOME minimizes, but may not bring a minimized window back to the front by itself; if the run seems to wait, click Glide in the dock or taskbar to answer its question. In a dry run the window is not minimized, so the model may see it.
+- **Locked during runs.** While a run is active, everything except **Stop** is disabled (tabs, task box, Skills, Settings). If the AI ever sees or clicks Glide's window, nothing happens.
+- **Windows, macOS, X11.** Before the first screenshot, Glide minimizes its window and waits until the system reports it minimized. If it is still visible after 1 s, the run stops with "Glide couldn't hide its window; stopping so the AI doesn't act on it". For a risky step the window is restored without taking keyboard focus and asks for attention in the taskbar; after your answer it minimizes again (and waits for that) before the step runs or the next screenshot is taken. It is restored when the run ends.
+- **Wayland.** Apps can't learn whether they are minimized, so Glide doesn't minimize at all and relies on the lock. When a question is waiting, the dock asks for attention and a desktop notification ("Glide needs your approval", fixed text, never model text) is sent over D-Bus; if notifications aren't available nothing else changes.
+- **Keyboard focus after an answer.** Clicking Allow or Deny moves focus. The step you allowed runs as shown. After that, key presses and typing with no point target are refused and the model is told "Focus may have changed; click the field or window you want first." until a click (or another action aimed at a point) runs. After a Deny this applies straight away.
+- The task sent to the model also says *"The Glide window is not part of the task."* In a dry run the window is not minimized, so the model may see it.
+- `glide gui` ignores the command-line model flags: runs always use the config file (Settings tab). Closing the window stops the run and waits up to 5 s for the current step to finish, so held keys and buttons are released.
+- **Windows:** starting `glide gui` from Explorer or a shortcut also opens a console window (glide is a console program); leave it open while the app runs.
 
 ### Audit log
 
