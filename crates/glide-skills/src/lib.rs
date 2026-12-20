@@ -2,11 +2,13 @@
 //!
 //! A skill file is **untrusted input**: replaying one goes through the same
 //! validation, policy and confirmation path as model-proposed actions.
+mod build;
 mod format;
 mod locate;
 mod prescan;
 mod replay;
 
+pub use build::skill_from_trace;
 pub use format::{
     load, parse, save, to_yaml, ParamSpec, Skill, SkillError, Step, StepTarget,
     MAX_DESCRIPTION_CHARS, MAX_INTENT_CHARS, MAX_NAME_CHARS, MAX_PARAMS, MAX_PARAM_NAME,

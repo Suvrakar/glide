@@ -17,6 +17,8 @@ async fn main() -> Result<()> {
         base_url,
         max_steps,
         config,
+        save,
+        name,
     } = &cli.command
     {
         let code = match run_do(
@@ -27,6 +29,7 @@ async fn main() -> Result<()> {
             base_url.clone(),
             *max_steps,
             config.as_deref(),
+            save.as_deref().map(|p| (p, name.as_deref())),
         )
         .await
         {
@@ -161,6 +164,7 @@ async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Resu
     serve_stdio(server).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_do(
     dry_run: bool,
     task: &str,
@@ -169,6 +173,7 @@ async fn run_do(
     base_url: Option<String>,
     max_steps: Option<u32>,
     config_path: Option<&std::path::Path>,
+    save: Option<(&std::path::Path, Option<&str>)>,
 ) -> Result<i32> {
     use glide_capture::Capturer;
     use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
@@ -177,6 +182,15 @@ async fn run_do(
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    let skill_name = save.map(|(path, name)| skill_name(path, name));
+    if let Some(n) = &skill_name {
+        if n.trim().is_empty() || n.chars().count() > glide_skills::MAX_NAME_CHARS {
+            bail!(
+                "skill name must be 1-{} characters (use --name)",
+                glide_skills::MAX_NAME_CHARS
+            );
+        }
+    }
     let mut cfg = config::load(config_path)?;
     if let Some(p) = provider {
         cfg.model.provider = p;
@@ -255,7 +269,14 @@ async fn run_do(
         None => &mut dry_input,
     };
     let mut confirmer = TerminalConfirmer;
-    let mut on_step = |r: &StepRecord| eprintln!("{}", step_line(r));
+    let mut records: Vec<StepRecord> = Vec::new();
+    let keep = save.is_some();
+    let mut on_step = |r: &StepRecord| {
+        eprintln!("{}", step_line(r));
+        if keep {
+            records.push(r.clone());
+        }
+    };
     let mut agent = Agent {
         capturer: capturer.as_ref(),
         input,
@@ -266,13 +287,15 @@ async fn run_do(
         cancel,
         options: AgentOptions {
             max_steps: effective_max_steps(dry_run, max_steps, cfg.safety.max_steps),
+            keep_shots: keep,
             ..AgentOptions::default()
         },
         on_step: &mut on_step,
     };
-    Ok(match agent.run(task).await? {
+    let outcome = agent.run(task).await?;
+    let code = match &outcome {
         Outcome::Done(summary) => {
-            println!("{}", glide_safety::sanitize(&summary, 2000));
+            println!("{}", glide_safety::sanitize(summary, 2000));
             0
         }
         Outcome::MaxSteps => {
@@ -283,7 +306,38 @@ async fn run_do(
             eprintln!("glide: cancelled");
             130
         }
-    })
+    };
+    if let (Some((path, _)), Some(name)) = (save, skill_name) {
+        if matches!(outcome, Outcome::Done(_)) {
+            let skill = glide_skills::skill_from_trace(&name, task, &records)?;
+            glide_skills::save(&skill, path)?;
+            eprintln!(
+                "glide: saved skill `{}` ({} steps) to {}",
+                glide_safety::sanitize(&skill.name, 200),
+                skill.steps.len(),
+                path.display()
+            );
+            if dry_run {
+                eprintln!(
+                    "glide: note: this was a dry run, so the saved steps were planned, not performed"
+                );
+            }
+        } else {
+            eprintln!("glide: not saving skill (task did not finish)");
+        }
+    }
+    Ok(code)
+}
+
+/// The skill's name: `--name`, else the save path's file name without extension.
+fn skill_name(path: &std::path::Path, name: Option<&str>) -> String {
+    match name {
+        Some(n) => n.to_string(),
+        None => path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 /// Step limit for `glide do`: an explicit --max-steps wins; a dry run defaults to 1.
@@ -316,6 +370,13 @@ mod tests {
     use glide_engine::StepRecord;
 
     #[test]
+    fn skill_name_defaults_to_file_stem() {
+        let p = std::path::Path::new("/tmp/open-calc.yaml");
+        assert_eq!(skill_name(p, None), "open-calc");
+        assert_eq!(skill_name(p, Some("x")), "x");
+    }
+
+    #[test]
     fn dry_run_defaults_to_one_step() {
         assert_eq!(effective_max_steps(true, None, 30), 1);
         assert_eq!(effective_max_steps(true, Some(5), 30), 5);
@@ -333,6 +394,7 @@ mod tests {
             },
             decision: "allowed".into(),
             result: "ok".into(),
+            shot: None,
         };
         let line = step_line(&r);
         assert!(!line.contains('\x1b'), "{line:?}");
@@ -348,6 +410,7 @@ mod tests {
             action: Action::Wait { ms: 1 },
             decision: "allowed".into(),
             result: "ok".into(),
+            shot: None,
         };
         assert!(!step_line(&r).contains(&"x".repeat(301)));
     }

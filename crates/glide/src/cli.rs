@@ -58,6 +58,13 @@ pub enum Command {
         /// Config file (default: <config dir>/glide/config.toml).
         #[arg(long)]
         config: Option<std::path::PathBuf>,
+        /// Save a successful run as a replayable skill (YAML) at this path.
+        /// Edit the file afterwards to turn literals into `{{param}}` placeholders.
+        #[arg(long, value_name = "PATH")]
+        save: Option<std::path::PathBuf>,
+        /// Name for the saved skill (default: the file name without extension).
+        #[arg(long, requires = "save")]
+        name: Option<String>,
     },
     /// Run an MCP server on stdio so Claude Code, Codex or Cursor can drive your desktop.
     Mcp {

@@ -1,5 +1,5 @@
 use crate::{map_action, parse_reply, system_prompt, AgentStep, ShotMap};
-use glide_capture::Capturer;
+use glide_capture::{Capturer, Frame};
 use glide_core::Action;
 use glide_input::InputDriver;
 use glide_models::{Message, ModelError, ModelProvider, ModelRequest, Part};
@@ -16,6 +16,9 @@ pub struct AgentOptions {
     pub history: usize,
     /// Pause before the single retry of a transient model error.
     pub retry_backoff_ms: u64,
+    /// Keep the downscaled shot each step was decided on in its `StepRecord`
+    /// (needed to save a skill; costs memory, so off by default).
+    pub keep_shots: bool,
 }
 
 impl Default for AgentOptions {
@@ -25,6 +28,7 @@ impl Default for AgentOptions {
             max_side: 1280,
             history: 8,
             retry_backoff_ms: 2000,
+            keep_shots: false,
         }
     }
 }
@@ -36,6 +40,8 @@ pub struct StepRecord {
     pub action: Action,
     pub decision: String,
     pub result: String,
+    /// The shot (shot space) the decision was made on; only with `keep_shots`.
+    pub shot: Option<Arc<Frame>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -206,7 +212,9 @@ impl Agent<'_> {
                 Ok(p) => p,
                 Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
             };
-            let system = system_prompt(shot.width, shot.height);
+            let (sw, sh) = (shot.width, shot.height);
+            let kept: Option<Arc<Frame>> = self.options.keep_shots.then(|| Arc::new(shot));
+            let system = system_prompt(sw, sh);
             let start = history.len().saturating_sub(self.options.history);
             let text = Self::task_text(task, &history[start..]);
             let AgentStep { thought, action } = match self.ask(&system, text, png).await {
@@ -223,6 +231,7 @@ impl Agent<'_> {
                         action,
                         decision: "done".into(),
                         result: "ok".into(),
+                        shot: kept,
                     },
                     "safe",
                 );
@@ -260,6 +269,7 @@ impl Agent<'_> {
                         action,
                         decision: "cancelled by user".into(),
                         result: "not executed".into(),
+                        shot: kept,
                     },
                     &risk_label,
                 );
@@ -289,6 +299,7 @@ impl Agent<'_> {
                 action,
                 decision,
                 result,
+                shot: kept,
             };
             history.push(rec.clone());
             self.report(rec, &risk_label);

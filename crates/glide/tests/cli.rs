@@ -149,3 +149,13 @@ fn mcp_stdout_is_protocol_only_and_lists_tools() {
     }
     assert_eq!(tools, Some(7), "stdout:\n{stdout}\nstderr:\n{stderr}");
 }
+
+#[test]
+fn do_help_lists_save() {
+    glide()
+        .args(["do", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--save"))
+        .stdout(predicate::str::contains("--name"));
+}

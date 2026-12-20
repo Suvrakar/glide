@@ -1137,6 +1137,7 @@ dependencies = [
  "glide-models",
  "glide-portal",
  "glide-safety",
+ "glide-skills",
  "predicates",
  "serde",
  "serde_json",
