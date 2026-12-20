@@ -114,6 +114,12 @@ impl Policy {
             }
         }
         if let Action::Type { text } = action {
+            // The model may see a terminal (possibly the one running Glide)
+            // and try to answer a "[y/N]" prompt itself. Glide's own prompt is
+            // also protected by the type-ahead flush; the user decides here.
+            if is_confirmation_answer(text) {
+                return Risk::Confirm(CONFIRMATION_ANSWER.into());
+            }
             if text.contains(['\n', '\r']) {
                 return Risk::Confirm("typed text presses Enter".into());
             }
@@ -141,10 +147,40 @@ impl Policy {
     }
 }
 
+/// Confirm reason for typed text that answers a yes/no prompt.
+pub const CONFIRMATION_ANSWER: &str =
+    "typed text looks like an answer to a [y/N] prompt (if it's Glide's own terminal, decline)";
+
+/// Typed text that is exactly "y" or "yes" (any case, surrounding whitespace
+/// and newlines ignored).
+fn is_confirmation_answer(text: &str) -> bool {
+    let t = text.trim();
+    t.eq_ignore_ascii_case("y") || t.eq_ignore_ascii_case("yes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glide_core::{MouseButton, Point, Target};
+
+    #[test]
+    fn typing_a_confirmation_answer_needs_confirmation() {
+        let p = Policy::default();
+        for t in ["y", "yes", "Y", "YES", "y\n", "yes\n", " Yes \r\n", "\ty"] {
+            assert_eq!(
+                p.classify("answer", &Action::Type { text: t.into() }),
+                Risk::Confirm(CONFIRMATION_ANSWER.into()),
+                "{t:?}"
+            );
+        }
+        for t in ["yes please", "yesterday", "you", "n", "hey"] {
+            assert!(
+                p.classify("x", &Action::Type { text: t.into() })
+                    != Risk::Confirm(CONFIRMATION_ANSWER.into()),
+                "{t:?}"
+            );
+        }
+    }
 
     fn click() -> Action {
         Action::Click {

@@ -823,3 +823,159 @@ async fn unresolved_element_keeps_no_shot() {
     assert!(h.steps[0].shot.is_none());
     assert!(h.steps[0].shot_action.is_none());
 }
+
+/// A scripted model that points in Gemini's normalized 0-1000 space.
+struct Normalized(Scripted);
+
+#[async_trait]
+impl ModelProvider for Normalized {
+    fn name(&self) -> &str {
+        "normalized"
+    }
+    fn coord_space(&self) -> glide_models::CoordSpace {
+        glide_models::CoordSpace::Normalized1000
+    }
+    async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
+        self.0.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn normalized_model_click_lands_on_the_screen_center() {
+    let center = r#"{"thought":"middle","action":{"type":"click","target":{"kind":"point","x":500,"y":500}}}"#;
+    let model = Normalized(Scripted::new(&[center, DONE]));
+    let mut h = Harness::new(vec![]);
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    // 2560x1440 screen, 1280x720 shot: (500,500) is the center (1280,720) ±1.
+    match &h.input.performed[..] {
+        [Action::Click {
+            target: Target::Point(p),
+            ..
+        }] => assert!((p.x - 1280).abs() <= 1 && (p.y - 720).abs() <= 1, "{p:?}"),
+        other => panic!("expected one click, got {other:?}"),
+    }
+    // The record holds shot pixels; the prompt speaks 0-1000 and the history
+    // shows the model its own coordinates.
+    assert!(matches!(
+        &h.steps[0].action,
+        Action::Click { target: Target::Point(p), .. } if *p == Point { x: 640, y: 360 }
+    ));
+    let reqs = model.0.requests.lock().unwrap();
+    assert!(reqs[0].system.contains("0 to 1000"), "{}", reqs[0].system);
+    let second = first_text(&reqs[1]);
+    assert!(second.contains("\"x\":500,\"y\":500"), "{second}");
+}
+
+#[tokio::test]
+async fn normalized_out_of_range_point_is_reasked_then_errors() {
+    let off = r#"{"action":{"type":"click","target":{"kind":"point","x":1280,"y":360}}}"#;
+    let model = Normalized(Scripted::new(&[off, off]));
+    let mut h = Harness::new(vec![]);
+    let err = h.run(&model, 10).await.unwrap_err();
+    assert!(matches!(err, EngineError::BadModelOutput(m) if m.contains("0-1000")));
+    assert!(h.input.performed.is_empty());
+    let reqs = model.0.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        matches!(reqs[1].messages[0].parts.last(), Some(Part::Text(t)) if t.contains("invalid"))
+    );
+}
+
+#[tokio::test]
+async fn normalized_element_list_is_in_0_1000() {
+    let model = Normalized(Scripted::new(&[DONE]));
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    let text = first_text(&model.0.requests.lock().unwrap()[0]);
+    // Save's center (100,65) in the 1280x720 shot is (78,90) in 0-1000.
+    assert!(text.contains("\"Save\" at (78,90)"), "{text}");
+}
+
+#[tokio::test]
+async fn third_identical_action_in_a_row_is_not_executed() {
+    let model = Scripted::new(&[CLICK, CLICK, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    // Two clicks run, the third is refused.
+    assert_eq!(h.input.performed.len(), 2, "{:?}", h.input.performed);
+    assert_eq!(h.steps.len(), 4);
+    assert_eq!(h.steps[2].step, 3);
+    assert_eq!(h.steps[2].decision, "not executed");
+    assert!(h.steps[2]
+        .result
+        .contains("repeated the same action 3 times"));
+    // The model is told on its next turn.
+    let reqs = model.requests.lock().unwrap();
+    let fourth = first_text(&reqs[3]);
+    assert!(
+        fourth.contains(
+            "You repeated the same action 3 times without progress; try a different approach or reply done."
+        ),
+        "{fourth}"
+    );
+}
+
+fn gray_frame(w: u32, h: u32, g: u8) -> glide_capture::Frame {
+    glide_capture::Frame::new(w, h, vec![g; (w * h * 4) as usize]).unwrap()
+}
+
+#[tokio::test]
+async fn identical_clicks_run_while_the_screen_keeps_changing() {
+    let model = Scripted::new(&[CLICK, CLICK, CLICK, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.capturer = FakeCapturer::sequence(
+        [20, 80, 140, 200, 250]
+            .into_iter()
+            .map(|g| gray_frame(1280, 720, g))
+            .collect(),
+    );
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(h.input.performed.len(), 4, "{:?}", h.input.performed);
+    assert!(h.steps[..4].iter().all(|r| r.decision == "allowed"));
+}
+
+#[tokio::test]
+async fn alternating_actions_on_an_unchanged_screen_are_caught() {
+    let other =
+        r#"{"thought":"other","action":{"type":"click","target":{"kind":"point","x":10,"y":10}}}"#;
+    let model = Scripted::new(&[CLICK, other, CLICK, other, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    // A,B,A,B run; the third A on the same screen is refused.
+    assert_eq!(h.input.performed.len(), 4, "{:?}", h.input.performed);
+    assert_eq!(h.steps[4].decision, "not executed");
+    assert!(h.steps[4].result.contains("repeated the same action"));
+}
+
+#[tokio::test]
+async fn scrolling_waiting_and_navigation_keys_may_repeat() {
+    let down = r#"{"thought":"next page","action":{"type":"key","combo":"pagedown"}}"#;
+    let back = r#"{"thought":"previous field","action":{"type":"key","combo":"shift+tab"}}"#;
+    let scroll = r#"{"thought":"more","action":{"type":"scroll","target":{"kind":"point","x":640,"y":360},"dx":0,"dy":3}}"#;
+    let wait = r#"{"thought":"loading","action":{"type":"wait","ms":1}}"#;
+    let model = Scripted::new(&[
+        down, down, down, back, back, back, scroll, scroll, scroll, wait, wait, wait, DONE,
+    ]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 20).await.unwrap();
+    // Waits are handled by the engine; everything else reached the driver.
+    assert_eq!(h.input.performed.len(), 9, "{:?}", h.input.performed);
+    assert!(h.steps[..12].iter().all(|r| r.decision == "allowed"));
+}
+
+#[tokio::test]
+async fn repeated_action_with_another_in_between_runs() {
+    let down = r#"{"thought":"scroll","action":{"type":"key","combo":"pagedown"}}"#;
+    let up = r#"{"thought":"back","action":{"type":"key","combo":"pageup"}}"#;
+    let model = Scripted::new(&[down, down, up, down, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(h.input.performed.len(), 4);
+}

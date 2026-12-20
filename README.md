@@ -93,6 +93,8 @@ glide --dry-run do "open the calculator" --provider anthropic     # Claude
 glide do "open the calculator and compute 12*34" --max-steps 10
 ```
 
+Tip: keep the terminal that runs Glide small or on another workspace/monitor so the AI doesn't see it.
+
 **6. Teach it once, replay it forever.** Save a successful run as a skill, then replay it without any AI calls:
 
 ```bash
@@ -198,6 +200,8 @@ GEMINI_API_KEY=... glide do "..." --provider gemini --model <gemini-model>
 # Show the first step it would take (screenshot is still sent to the model; nothing is clicked)
 glide --dry-run do "..."
 ```
+
+Gemini points most accurately in its native coordinates (0–1000, normalized to the screenshot), so Glide asks Gemini for those and converts them to pixels automatically; other providers are asked for pixels. Nothing to configure.
 
 `GLIDE_API_KEY` is a key for whichever provider you chose. It takes precedence over `api_key` in the config file, which takes precedence over the provider's own variable (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`).
 

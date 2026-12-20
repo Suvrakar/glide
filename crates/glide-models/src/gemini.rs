@@ -1,4 +1,6 @@
-use crate::{b64, send_json, truncate, ModelError, ModelProvider, ModelRequest, Part, Role};
+use crate::{
+    b64, send_json, truncate, CoordSpace, ModelError, ModelProvider, ModelRequest, Part, Role,
+};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -67,6 +69,11 @@ impl ModelProvider for Gemini {
     fn name(&self) -> &str {
         "gemini"
     }
+    /// Gemini points accurately only in its native 0-1000 normalized space;
+    /// asked for pixels it is off by ~15 px on a 960x540 shot.
+    fn coord_space(&self) -> CoordSpace {
+        CoordSpace::Normalized1000
+    }
     async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
         let rb = self
             .http
@@ -104,6 +111,12 @@ mod tests {
                 Part::Png(vec![1, 2, 3]),
             ])],
         }
+    }
+
+    #[test]
+    fn gemini_points_in_normalized_1000() {
+        let g = Gemini::new("http://x", "k".into(), "g1");
+        assert_eq!(g.coord_space(), CoordSpace::Normalized1000);
     }
 
     #[test]
