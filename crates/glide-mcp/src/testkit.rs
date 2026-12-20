@@ -92,3 +92,16 @@ pub fn click(x: i32, y: i32) -> Action {
         count: 1,
     }
 }
+
+/// Worker whose screenshots block until a unit is sent on the returned
+/// sender, so jobs queued meanwhile are processed in a known order.
+pub fn gated() -> (Rig, std::sync::mpsc::Sender<()>) {
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let rig = setup_with(vec![true, true], 10, move || {
+        Box::new(GateCapturer {
+            inner: FakeCapturer::solid(2560, 1440),
+            gate,
+        })
+    });
+    (rig, release)
+}

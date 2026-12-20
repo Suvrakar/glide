@@ -339,7 +339,11 @@ impl Worker {
         }
         match outcome {
             Ok(()) => {
-                self.declines = 0;
+                // Only a human "yes" ends a decline streak; safe actions
+                // in between must not launder repeated refusals.
+                if decision == "confirmed" {
+                    self.declines = 0;
+                }
                 self.audit(intent, &action, &label, decision, "ok");
                 Ok("ok".into())
             }
@@ -354,7 +358,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{click, setup, setup_with, FlakyCapturer, GateCapturer, Rig};
+    use crate::testkit::{click, gated, setup, setup_with, FlakyCapturer};
     use glide_capture::FakeCapturer;
     use glide_core::Key;
     use std::cell::Cell;
@@ -492,19 +496,19 @@ mod tests {
     }
 
     #[test]
-    fn denials_count_toward_lockout_and_success_resets() {
-        let (h, rec, _) = setup(vec![false, false, true], 10);
+    fn denials_count_toward_lockout_and_confirmation_resets() {
+        let (h, rec, _) = setup(vec![false, true, false, true], 10);
         h.screenshot_blocking(1280).unwrap();
         let long = || Action::Type {
             text: "y".repeat(1000),
         };
-        // decline, too-long denial, then a success resets the streak.
+        // decline, too-long denial, then a confirmed action resets the streak.
         assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
         assert!(h.act_blocking("type to send".into(), long()).is_err());
-        assert!(h.act_blocking("click the box".into(), click(1, 1)).is_ok());
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_ok());
         assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
         assert!(h.act_blocking("type to send".into(), long()).is_err());
-        assert!(h.act_blocking("click the box".into(), click(1, 1)).is_ok());
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_ok());
         assert_eq!(rec.lock().unwrap().len(), 2);
         // Three in a row now locks out.
         assert!(h.act_blocking("type to send".into(), long()).is_err());
@@ -515,6 +519,24 @@ mod tests {
                 .unwrap_err(),
             "too many declined actions; restart glide mcp to continue"
         );
+    }
+
+    #[test]
+    fn safe_actions_do_not_reset_decline_streak() {
+        let (h, rec, _) = setup(vec![false, false, false], 10);
+        h.screenshot_blocking(1280).unwrap();
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
+        h.act_blocking("wait".into(), Action::Wait { ms: 0 })
+            .unwrap();
+        h.act_blocking("click the box".into(), click(1, 1)).unwrap();
+        assert!(h.act_blocking("click Send".into(), click(1, 1)).is_err());
+        assert_eq!(
+            h.act_blocking("click the box".into(), click(1, 1))
+                .unwrap_err(),
+            LOCKED
+        );
+        assert_eq!(rec.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -532,19 +554,6 @@ mod tests {
         assert_eq!(rec.lock().unwrap().len(), MAX_DIALOGS as usize);
         // Safe actions still work.
         h.act_blocking("click the box".into(), click(1, 1)).unwrap();
-    }
-
-    /// Holds the worker inside a screenshot until `release` is sent, so jobs
-    /// queued meanwhile are processed in a known order.
-    fn gated() -> (Rig, std::sync::mpsc::Sender<()>) {
-        let (release, gate) = std::sync::mpsc::channel::<()>();
-        let rig = setup_with(vec![true, true], 10, move || {
-            Box::new(GateCapturer {
-                inner: FakeCapturer::solid(2560, 1440),
-                gate,
-            })
-        });
-        (rig, release)
     }
 
     #[test]
