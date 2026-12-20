@@ -28,12 +28,19 @@ glide-safety.workspace = true
 glide-mcp.workspace = true
 glide-skills = { workspace = true, features = ["record"] }
 glide-a11y.workspace = true
+glide-voice.workspace = true
 anthropic.workspace = true
 tokio.workspace = true
 serde.workspace = true
 toml.workspace = true
 directories.workspace = true
 ctrlc.workspace = true
+
+[features]
+default = []
+# `glide listen` / `glide voice transcribe|devices`: real microphone (cpal) and
+# local whisper.cpp. Needs cmake and a C++ compiler; libasound2-dev on Linux.
+voice = ["glide-voice/mic", "glide-voice/whisper"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 glide-portal.workspace = true

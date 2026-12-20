@@ -116,13 +116,34 @@ pub fn installed_model(dir: &Path, spec: &ModelSpec) -> Result<PathBuf, VoiceErr
         });
     }
     if !verify_file(&path, spec)? {
-        return Err(VoiceError::Checksum(format!(
-            "{}; re-download with `glide voice download-model {} --force`",
-            path.display(),
-            spec.name
-        )));
+        return Err(corrupt(&path, spec));
     }
     Ok(path)
+}
+
+/// Reads an installed model into memory and verifies those exact bytes, so
+/// what gets parsed is what was checked (no window to swap the file).
+/// `ModelMissing` / `Checksum` like [`installed_model`].
+pub fn read_verified(dir: &Path, spec: &ModelSpec) -> Result<Vec<u8>, VoiceError> {
+    let path = spec.path_in(dir);
+    if !path.is_file() {
+        return Err(VoiceError::ModelMissing {
+            name: spec.name.to_string(),
+        });
+    }
+    let bytes = std::fs::read(&path)?;
+    if bytes.len() as u64 != spec.size || hex(&Sha256::digest(&bytes)) != spec.sha256 {
+        return Err(corrupt(&path, spec));
+    }
+    Ok(bytes)
+}
+
+fn corrupt(path: &Path, spec: &ModelSpec) -> VoiceError {
+    VoiceError::Checksum(format!(
+        "{}; re-download with `glide voice download-model {} --force`",
+        path.display(),
+        spec.name
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +376,28 @@ mod tests {
         assert!(err.to_string().contains("--force"), "{err}");
         std::fs::write(d.join("hello.bin"), b"hello").unwrap();
         assert_eq!(installed_model(&d, &HELLO).unwrap(), d.join("hello.bin"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn read_verified_returns_checked_bytes() {
+        let d = tmp("readv");
+        assert!(matches!(
+            read_verified(&d, &HELLO),
+            Err(VoiceError::ModelMissing { .. })
+        ));
+        std::fs::write(d.join("hello.bin"), b"hellO").unwrap();
+        assert!(matches!(
+            read_verified(&d, &HELLO),
+            Err(VoiceError::Checksum(_))
+        ));
+        std::fs::write(d.join("hello.bin"), b"hello!").unwrap();
+        assert!(matches!(
+            read_verified(&d, &HELLO),
+            Err(VoiceError::Checksum(_))
+        ));
+        std::fs::write(d.join("hello.bin"), b"hello").unwrap();
+        assert_eq!(read_verified(&d, &HELLO).unwrap(), b"hello");
         std::fs::remove_dir_all(&d).ok();
     }
 
