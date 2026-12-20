@@ -550,8 +550,10 @@ mod tests {
             Ok(MONO16)
         }
         fn read(&mut self, _t: Duration) -> Result<Option<Vec<f32>>, VoiceError> {
+            // 0.1 s of audio per read: enough for the 0.3 s minimum even on a
+            // slow CI machine where the sleep below takes much longer.
             std::thread::sleep(Duration::from_millis(5));
-            Ok(Some(vec![0.0; 160]))
+            Ok(Some(vec![0.0; 1600]))
         }
         fn stop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
