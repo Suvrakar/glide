@@ -1,6 +1,7 @@
 //! Test doubles shared by the worker and server tests. Never touches real
 //! capture, input or dialogs.
 use crate::worker::{Desktop, WorkerConfig, WorkerHandle};
+use glide_a11y::{A11yProvider, ElementTree, FakeProvider};
 use glide_capture::{CaptureError, Capturer, FakeCapturer, Screen};
 use glide_core::{Action, Point, Target};
 use glide_input::{InputDriver, InputError};
@@ -69,6 +70,28 @@ pub fn setup_with<C>(answers: Vec<bool>, max_actions: u32, capturer: C) -> Rig
 where
     C: FnOnce() -> Box<dyn Capturer> + Send + 'static,
 {
+    setup_full(answers, max_actions, capturer, None)
+}
+
+/// Worker over a 2560x1440 fake screen whose accessibility tree is `tree`.
+pub fn setup_a11y(answers: Vec<bool>, tree: ElementTree) -> Rig {
+    setup_full(
+        answers,
+        10,
+        || Box::new(FakeCapturer::solid(2560, 1440)),
+        Some(tree),
+    )
+}
+
+fn setup_full<C>(
+    answers: Vec<bool>,
+    max_actions: u32,
+    capturer: C,
+    tree: Option<ElementTree>,
+) -> Rig
+where
+    C: FnOnce() -> Box<dyn Capturer> + Send + 'static,
+{
     let rec = Arc::new(Mutex::new(Vec::new()));
     let conf = Arc::new(Mutex::new(ScriptedConfirmer::new(answers)));
     let (r, c) = (rec.clone(), conf.clone());
@@ -79,6 +102,7 @@ where
             policy: Policy::default(),
             confirmer: Box::new(SharedConfirmer(c)),
             audit: None,
+            a11y: tree.map(|t| Box::new(FakeProvider::new(t)) as Box<dyn A11yProvider>),
         })
     })
     .unwrap();
@@ -104,4 +128,22 @@ pub fn gated() -> (Rig, std::sync::mpsc::Sender<()>) {
         })
     });
     (rig, release)
+}
+
+/// "Delete account" covers screen (1280,720), where shot (640,360) lands.
+pub fn risky_tree() -> ElementTree {
+    let r = |x, y, w, h| glide_core::Rect { x, y, w, h };
+    ElementTree {
+        app: "Settings".into(),
+        elements: vec![
+            glide_a11y::element("push button", "Save", r(100, 100, 200, 60), &[0, 1]),
+            glide_a11y::element(
+                "push button",
+                "Delete account",
+                r(1200, 700, 200, 60),
+                &[0, 2],
+            ),
+        ],
+        truncated: false,
+    }
 }

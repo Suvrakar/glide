@@ -147,5 +147,5 @@ fn mcp_stdout_is_protocol_only_and_lists_tools() {
             tools = v["result"]["tools"].as_array().map(|a| a.len());
         }
     }
-    assert_eq!(tools, Some(7), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(tools, Some(8), "stdout:\n{stdout}\nstderr:\n{stderr}");
 }

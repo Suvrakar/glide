@@ -149,6 +149,7 @@ async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Resu
             policy,
             confirmer: Box::new(DialogConfirmer),
             audit,
+            a11y: None,
         })
     };
     let worker = WorkerHandle::spawn(WorkerConfig { max_actions }, make)
