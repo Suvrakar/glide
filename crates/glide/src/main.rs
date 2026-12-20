@@ -269,6 +269,7 @@ async fn run_do(
             ..AgentOptions::default()
         },
         on_step: &mut on_step,
+        a11y: None,
     };
     Ok(match agent.run(task).await? {
         Outcome::Done(summary) => {

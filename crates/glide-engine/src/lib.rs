@@ -9,4 +9,6 @@ pub use coords::{map_action, ShotMap};
 pub use grounding::{
     describe, element_lines, resolve_targets, target_note, Touched, MAX_PROMPT_ELEMENTS, NO_TREE,
 };
-pub use protocol::{parse_reply, system_prompt, AgentStep, ParseError};
+pub use protocol::{
+    parse_reply, system_prompt, system_prompt_with, AgentStep, ParseError, ELEMENT_TARGETS,
+};
