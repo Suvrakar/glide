@@ -922,6 +922,38 @@ async fn third_identical_action_in_a_row_is_not_executed() {
     );
 }
 
+fn gray_frame(w: u32, h: u32, g: u8) -> glide_capture::Frame {
+    glide_capture::Frame::new(w, h, vec![g; (w * h * 4) as usize]).unwrap()
+}
+
+#[tokio::test]
+async fn identical_clicks_run_while_the_screen_keeps_changing() {
+    let model = Scripted::new(&[CLICK, CLICK, CLICK, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.capturer = FakeCapturer::sequence(
+        [20, 80, 140, 200, 250]
+            .into_iter()
+            .map(|g| gray_frame(1280, 720, g))
+            .collect(),
+    );
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(h.input.performed.len(), 4, "{:?}", h.input.performed);
+    assert!(h.steps[..4].iter().all(|r| r.decision == "allowed"));
+}
+
+#[tokio::test]
+async fn alternating_actions_on_an_unchanged_screen_are_caught() {
+    let other =
+        r#"{"thought":"other","action":{"type":"click","target":{"kind":"point","x":10,"y":10}}}"#;
+    let model = Scripted::new(&[CLICK, other, CLICK, other, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    // A,B,A,B run; the third A on the same screen is refused.
+    assert_eq!(h.input.performed.len(), 4, "{:?}", h.input.performed);
+    assert_eq!(h.steps[4].decision, "not executed");
+    assert!(h.steps[4].result.contains("repeated the same action"));
+}
+
 #[tokio::test]
 async fn scrolling_waiting_and_navigation_keys_may_repeat() {
     let down = r#"{"thought":"next page","action":{"type":"key","combo":"pagedown"}}"#;

@@ -1,3 +1,4 @@
+use crate::repeat::{Fingerprint, RepeatGuard};
 use crate::{
     audit_targets, confirm_target_line, element_lines_in, element_targets_allowed, map_action,
     parse_reply_in, resolve_targets, system_prompt_for, target_note, ModelStep, ShotMap,
@@ -46,9 +47,6 @@ impl Default for AgentOptions {
     }
 }
 
-/// The same proposed action this many times in a row is not executed
-/// (scroll, wait and navigation keys excepted).
-pub const MAX_REPEATS: usize = 3;
 /// `StepRecord::result` of a refused repeat, fed back to the model.
 pub const REPEAT_FEEDBACK: &str =
     "You repeated the same action 3 times without progress; try a different approach or reply done.";
@@ -357,9 +355,7 @@ impl Agent<'_> {
     pub async fn run(&mut self, task: &str) -> Result<Outcome, EngineError> {
         let mut history: Vec<(StepRecord, Action)> = Vec::new();
         let mut a11y_warned = false;
-        // The last proposed action (as the model wrote it) and how many times
-        // in a row it was proposed.
-        let mut last: Option<(String, usize)> = None;
+        let mut repeats = RepeatGuard::default();
         for step in 1..=self.options.max_steps {
             if self.cancelled() {
                 return Ok(Outcome::Cancelled);
@@ -373,6 +369,7 @@ impl Agent<'_> {
                 Some((w, h)) => ShotMap::for_input_space(shot.width, shot.height, w, h),
                 None => ShotMap::new(&screen, shot.width, shot.height),
             };
+            let screen_fp = Fingerprint::of(&shot);
             let png = match shot.to_png() {
                 Ok(p) => p,
                 Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
@@ -418,15 +415,11 @@ impl Agent<'_> {
                 return Ok(Outcome::Done(summary));
             }
 
-            // A stuck model repeating itself: refuse the third identical
-            // proposal in a row and tell it so.
+            // A stuck model repeating itself on an unchanged screen: refuse
+            // the third identical proposal within the window and tell it so.
             let json = serde_json::to_string(&said).unwrap_or_default();
-            let repeats = match &last {
-                Some((prev, n)) if *prev == json => n + 1,
-                _ => 1,
-            };
-            last = Some((json, repeats));
-            if repeats >= MAX_REPEATS && !repeat_ok(&action) {
+            let stuck = repeats.propose(&json, screen_fp);
+            if stuck && !repeat_ok(&action) {
                 let rec = StepRecord::new(step, thought, action, "not executed", REPEAT_FEEDBACK);
                 history.push((rec.clone(), said));
                 self.report(rec, "repeated action");

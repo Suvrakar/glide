@@ -3,11 +3,12 @@ mod agent;
 mod coords;
 mod grounding;
 mod protocol;
+mod repeat;
 mod space;
 
 pub use agent::{
     Agent, AgentOptions, EngineError, Outcome, StepRecord, DECISION_ALLOWED, DECISION_CONFIRMED,
-    MAX_REPEATS, REPEAT_FEEDBACK,
+    REPEAT_FEEDBACK,
 };
 pub use coords::{map_action, ShotMap};
 pub use glide_models::CoordSpace;
@@ -20,6 +21,7 @@ pub use protocol::{
     parse_reply, system_prompt, system_prompt_for, system_prompt_with, AgentStep, ParseError,
     ELEMENT_TARGETS, SELF_TERMINAL_RULE,
 };
+pub use repeat::{Fingerprint, RepeatGuard, MAX_REPEATS, REPEAT_WINDOW};
 pub use space::{
     action_to_model, action_to_shot, parse_reply_in, point_to_model, point_to_shot, ModelStep,
     NORM_MAX,

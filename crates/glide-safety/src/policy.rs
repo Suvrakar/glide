@@ -114,10 +114,11 @@ impl Policy {
             }
         }
         if let Action::Type { text } = action {
-            // The model may see the terminal running Glide and try to answer
-            // its "Allow? [y/N]" prompt itself.
+            // The model may see a terminal (possibly the one running Glide)
+            // and try to answer a "[y/N]" prompt itself. Glide's own prompt is
+            // also protected by the type-ahead flush; the user decides here.
             if is_confirmation_answer(text) {
-                return Risk::Deny(SELF_CONFIRM_DENIED.into());
+                return Risk::Confirm(CONFIRMATION_ANSWER.into());
             }
             if text.contains(['\n', '\r']) {
                 return Risk::Confirm("typed text presses Enter".into());
@@ -146,8 +147,9 @@ impl Policy {
     }
 }
 
-/// Deny reason for typed text that answers Glide's own confirmation prompt.
-pub const SELF_CONFIRM_DENIED: &str = "looks like an answer to Glide's own confirmation prompt";
+/// Confirm reason for typed text that answers a yes/no prompt.
+pub const CONFIRMATION_ANSWER: &str =
+    "typed text looks like an answer to a [y/N] prompt (if it's Glide's own terminal, decline)";
 
 /// Typed text that is exactly "y" or "yes" (any case, surrounding whitespace
 /// and newlines ignored).
@@ -162,21 +164,19 @@ mod tests {
     use glide_core::{MouseButton, Point, Target};
 
     #[test]
-    fn typing_a_confirmation_answer_is_denied() {
+    fn typing_a_confirmation_answer_needs_confirmation() {
         let p = Policy::default();
         for t in ["y", "yes", "Y", "YES", "y\n", "yes\n", " Yes \r\n", "\ty"] {
             assert_eq!(
                 p.classify("answer", &Action::Type { text: t.into() }),
-                Risk::Deny(SELF_CONFIRM_DENIED.into()),
+                Risk::Confirm(CONFIRMATION_ANSWER.into()),
                 "{t:?}"
             );
         }
         for t in ["yes please", "yesterday", "you", "n", "hey"] {
             assert!(
-                !matches!(
-                    p.classify("x", &Action::Type { text: t.into() }),
-                    Risk::Deny(_)
-                ),
+                p.classify("x", &Action::Type { text: t.into() })
+                    != Risk::Confirm(CONFIRMATION_ANSWER.into()),
                 "{t:?}"
             );
         }
