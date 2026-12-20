@@ -28,6 +28,8 @@ xcap = "0.10"
 # Same versions xcap 0.10 uses, so nothing is duplicated.
 pipewire = "0.10"
 ashpd = { version = "0.14", default-features = false }
+# Same major as ashpd 0.14 (zbus 6), so AT-SPI does not add a second zbus.
+zbus = { version = "6.7", default-features = false, features = ["default-rt"] }
 enigo = "0.3"
 clap = { version = "4", features = ["derive"] }
 assert_cmd = "2"

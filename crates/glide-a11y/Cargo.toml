@@ -12,3 +12,6 @@ authors.workspace = true
 glide-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
