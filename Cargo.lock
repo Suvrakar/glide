@@ -1458,7 +1458,10 @@ dependencies = [
  "cpal",
  "glide-safety",
  "hound",
+ "reqwest",
+ "sha2",
  "thiserror 2.0.21",
+ "tokio",
  "whisper-rs",
  "wiremock",
 ]

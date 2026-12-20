@@ -19,8 +19,11 @@ whisper = ["dep:whisper-rs"]
 glide-safety.workspace = true
 thiserror.workspace = true
 hound.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
 cpal = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio.workspace = true
 wiremock.workspace = true

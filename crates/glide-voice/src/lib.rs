@@ -6,6 +6,7 @@
 //! are opt-in cargo features.
 pub mod audio;
 mod error;
+pub mod models;
 pub mod record;
 pub mod review;
 pub mod source;
@@ -15,6 +16,10 @@ pub mod wav;
 
 pub use audio::{downmix, resample_to_16k, rms, Audio, WHISPER_RATE};
 pub use error::VoiceError;
+pub use models::{
+    download_model, installed_model, language_ok, verify_file, DownloadOutcome, ModelSpec,
+    DEFAULT_MODEL, MODELS,
+};
 pub use record::{record, RecordOptions, StopReason};
 pub use review::{review_transcript, Review};
 pub use source::{AudioSource, FakeAudioSource, Format};
