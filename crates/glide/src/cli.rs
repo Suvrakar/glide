@@ -47,17 +47,8 @@ pub enum Command {
     Do {
         /// What you want done, in plain words.
         task: String,
-        #[arg(long, value_enum)]
-        provider: Option<crate::config::Provider>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        base_url: Option<String>,
-        #[arg(long)]
-        max_steps: Option<u32>,
-        /// Config file (default: <config dir>/glide/config.toml).
-        #[arg(long)]
-        config: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        opts: RunOpts,
         /// Save a successful run as a replayable skill (YAML) at this path.
         /// Edit the file afterwards to turn literals into `{{param}}` placeholders.
         /// Typed text is saved verbatim — review before sharing. The file is
@@ -70,9 +61,6 @@ pub enum Command {
         /// Overwrite the --save file if it already exists.
         #[arg(long, requires = "save")]
         force: bool,
-        /// Don't read the accessibility tree (screenshots only).
-        #[arg(long)]
-        no_a11y: bool,
     },
     /// Teach a skill by doing the task yourself (X11, Windows, macOS; not Wayland).
     /// Press Ctrl+Alt+End to finish (on a Mac keyboard: Ctrl+Option+fn+Right).
@@ -117,6 +105,34 @@ pub enum Command {
         /// Don't read the accessibility tree (screenshots only).
         #[arg(long)]
         no_a11y: bool,
+        /// Heal only with a local Ollama: no proxies, no redirects; nothing leaves this machine.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Speak a task: press Enter, talk, press Enter. Transcribed locally, shown, and run only if you confirm.
+    Listen {
+        #[command(flatten)]
+        opts: RunOpts,
+        /// Whisper model (tiny, base, small, tiny.en, base.en, small.en). Default: [voice] model or base.
+        #[arg(long)]
+        voice_model: Option<String>,
+        /// Spoken language code (e.g. en, de) or auto.
+        #[arg(long)]
+        language: Option<String>,
+        /// Stop recording after N seconds (1-300).
+        #[arg(long)]
+        max_seconds: Option<u32>,
+        /// Also stop after 1.5 s of silence.
+        #[arg(long)]
+        auto_stop: bool,
+        /// Microphone: part of the device name (see `glide voice devices`).
+        #[arg(long)]
+        device: Option<String>,
+    },
+    /// Manage local speech-to-text.
+    Voice {
+        #[command(subcommand)]
+        cmd: VoiceCmd,
     },
     /// Run an MCP server on stdio so Claude Code, Codex or Cursor can drive your desktop.
     Mcp {
@@ -132,6 +148,54 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum VoiceCmd {
+    /// List voice models and whether they are installed.
+    List,
+    /// Download a voice model (verified by SHA-256). The only Glide command that downloads.
+    DownloadModel {
+        name: String,
+        /// Download again even if a verified copy is installed.
+        #[arg(long)]
+        force: bool,
+        /// Download even though the config has preset = "offline".
+        #[arg(long)]
+        allow_online: bool,
+    },
+    /// Transcribe a WAV file locally (needs the voice feature).
+    Transcribe {
+        wav: PathBuf,
+        #[arg(long)]
+        voice_model: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+    },
+    /// List microphones (needs the voice feature).
+    Devices,
+}
+
+/// Model and run options shared by `do` and `listen`.
+#[derive(Debug, clap::Args, Clone, Default)]
+pub struct RunOpts {
+    #[arg(long, value_enum)]
+    pub provider: Option<crate::config::Provider>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub base_url: Option<String>,
+    #[arg(long)]
+    pub max_steps: Option<u32>,
+    /// Config file (default: <config dir>/glide/config.toml).
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Guarantee nothing leaves this machine: local Ollama only, no proxies, no redirects.
+    #[arg(long)]
+    pub offline: bool,
+    /// Don't read the accessibility tree (screenshots only).
+    #[arg(long)]
+    pub no_a11y: bool,
+}
+
 impl Command {
     /// Converts an input command into an `Action`. `Shot` returns `None`.
     pub fn to_action(&self) -> Result<Option<Action>> {
@@ -140,6 +204,8 @@ impl Command {
             | Command::Do { .. }
             | Command::Record { .. }
             | Command::Run { .. }
+            | Command::Listen { .. }
+            | Command::Voice { .. }
             | Command::Mcp { .. } => return Ok(None),
             Command::Click {
                 x,

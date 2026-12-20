@@ -1,6 +1,7 @@
 mod backend;
 mod cli;
 mod config;
+mod voice_cmd;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -12,28 +13,18 @@ async fn main() -> Result<()> {
 
     if let Command::Do {
         task,
-        provider,
-        model,
-        base_url,
-        max_steps,
-        config,
+        opts,
         save,
         name,
         force,
-        no_a11y,
     } = &cli.command
     {
         let code = match run_do(
             cli.dry_run,
             task,
-            *provider,
-            model.clone(),
-            base_url.clone(),
-            *max_steps,
-            config.as_deref(),
+            opts,
             save.as_deref().map(|p| (p, name.as_deref())),
             *force,
-            *no_a11y,
         )
         .await
         {
@@ -44,6 +35,46 @@ async fn main() -> Result<()> {
                     glide_safety::sanitize(&format!("{e:#}"), 2000)
                 );
                 std::process::exit(1);
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Command::Voice { cmd } = &cli.command {
+        if let Err(e) = run_voice(cmd).await {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Command::Listen {
+        opts,
+        voice_model,
+        language,
+        max_seconds,
+        auto_stop,
+        device,
+    } = &cli.command
+    {
+        let args = ListenArgs {
+            voice_model: voice_model.as_deref(),
+            language: language.as_deref(),
+            max_seconds: *max_seconds,
+            auto_stop: *auto_stop,
+            device: device.as_deref(),
+        };
+        let code = match run_listen(cli.dry_run, opts, args).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                1
             }
         };
         std::process::exit(code);
@@ -60,9 +91,10 @@ async fn main() -> Result<()> {
         base_url,
         config,
         no_a11y,
+        offline,
     } = &cli.command
     {
-        let opts = RunOpts {
+        let opts = SkillOpts {
             dry_run: cli.dry_run,
             params,
             no_heal: *no_heal,
@@ -73,6 +105,7 @@ async fn main() -> Result<()> {
             base_url: base_url.clone(),
             config: config.as_deref(),
             no_a11y: *no_a11y,
+            offline: *offline,
         };
         let code = match run_skill(path, opts).await {
             Ok(code) => code,
@@ -173,6 +206,9 @@ async fn run_mcp(
     use glide_safety::{AuditLog, DialogConfirmer, Policy};
 
     let cfg = config::load(None)?;
+    if let Some(note) = mcp_offline_note(&cfg.model) {
+        eprintln!("{note}");
+    }
     let remember = cfg.safety.remember_portal_permission;
     let mut policy = Policy::default();
     if let Some(words) = cfg.safety.confirm_words.clone() {
@@ -233,26 +269,13 @@ async fn run_mcp(
     serve_stdio(server).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_do(
     dry_run: bool,
     task: &str,
-    provider: Option<config::Provider>,
-    model: Option<String>,
-    base_url: Option<String>,
-    max_steps: Option<u32>,
-    config_path: Option<&std::path::Path>,
+    opts: &cli::RunOpts,
     save: Option<(&std::path::Path, Option<&str>)>,
     force: bool,
-    no_a11y: bool,
 ) -> Result<i32> {
-    use glide_capture::Capturer;
-    use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
-    use glide_input::{InputDriver, RecordingDriver};
-    use glide_safety::{AuditLog, Policy, TerminalConfirmer};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
     let skill_name = save.map(|(path, name)| skill_name(path, name));
     if let Some(n) = &skill_name {
         if n.trim().is_empty() || n.chars().count() > glide_skills::MAX_NAME_CHARS {
@@ -265,7 +288,30 @@ async fn run_do(
     if let Some((path, _)) = save {
         check_save_path(path, force).map_err(anyhow::Error::msg)?;
     }
-    let mut cfg = config::load(config_path)?;
+    let (cfg, prepared) = prepare_run(opts)?;
+    execute_task(
+        TaskRun {
+            dry_run,
+            task,
+            max_steps: opts.max_steps,
+            no_a11y: opts.no_a11y,
+            save: save.zip(skill_name).map(|((p, _), n)| (p, n)),
+            pre_audit: None,
+            confirmer: None,
+        },
+        &cfg,
+        prepared,
+    )
+    .await
+}
+
+/// Applies CLI model overrides to the loaded config.
+fn apply_model_overrides(
+    cfg: &mut config::Config,
+    provider: Option<config::Provider>,
+    model: Option<String>,
+    base_url: Option<String>,
+) {
     if let Some(p) = provider {
         cfg.model.provider = p;
     }
@@ -275,11 +321,369 @@ async fn run_do(
     if base_url.is_some() {
         cfg.model.base_url = base_url;
     }
-    let resolved = config::resolve(&cfg.model)?;
-    if config::key_withheld(&cfg.model, &resolved) {
+}
+
+/// Loads config, applies CLI overrides and prepares the model (enforcing
+/// offline mode). Opens no backend, portal or microphone.
+fn prepare_run(opts: &cli::RunOpts) -> Result<(config::Config, config::PreparedModel)> {
+    let mut cfg = config::load(opts.config.as_deref())?;
+    apply_model_overrides(
+        &mut cfg,
+        opts.provider,
+        opts.model.clone(),
+        opts.base_url.clone(),
+    );
+    let prepared = prepare_and_report(&cfg.model, opts.offline)?;
+    Ok((cfg, prepared))
+}
+
+/// `config::prepare_model` plus the user-facing notes about the key and offline mode.
+fn prepare_and_report(m: &config::ModelConfig, offline: bool) -> Result<config::PreparedModel> {
+    let prepared = config::prepare_model(m, offline)?;
+    if config::key_withheld(m, &prepared.resolved) {
         eprintln!("glide: not sending API key to non-local plain-http endpoint");
     }
-    let provider = config::build_provider(&resolved)?;
+    if prepared.offline {
+        eprintln!("{}", offline_note(&prepared.resolved.base_url));
+    }
+    Ok(prepared)
+}
+
+fn offline_note(base_url: &str) -> String {
+    format!(
+        "glide: offline mode: Ollama at {} (no proxies, no redirects; nothing leaves this machine)",
+        glide_safety::sanitize(base_url, 200)
+    )
+}
+
+/// `glide mcp` can't enforce offline mode: the client decides where
+/// screenshots go.
+fn mcp_offline_note(m: &config::ModelConfig) -> Option<&'static str> {
+    (m.preset == Some(config::Preset::Offline)).then_some(
+        "glide: note: preset = \"offline\" can't be enforced over MCP: the MCP client receives the screenshots and may send them to a cloud model",
+    )
+}
+
+/// `glide voice …`.
+async fn run_voice(cmd: &cli::VoiceCmd) -> Result<()> {
+    use cli::VoiceCmd;
+    match cmd {
+        VoiceCmd::List => voice_cmd::list(),
+        VoiceCmd::DownloadModel {
+            name,
+            force,
+            allow_online,
+        } => voice_cmd::download_model(name, *force, *allow_online).await,
+        #[cfg(feature = "voice")]
+        VoiceCmd::Transcribe {
+            wav,
+            voice_model,
+            language,
+        } => {
+            let cfg = config::load(None)?;
+            voice_cmd::transcribe_file(wav, voice_model.as_deref(), language.as_deref(), &cfg.voice)
+        }
+        #[cfg(feature = "voice")]
+        VoiceCmd::Devices => voice_cmd::devices(),
+        #[cfg(not(feature = "voice"))]
+        VoiceCmd::Transcribe { .. } | VoiceCmd::Devices => bail!(voice_cmd::NO_VOICE),
+    }
+}
+
+/// `glide listen` voice flags.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+struct ListenArgs<'a> {
+    voice_model: Option<&'a str>,
+    language: Option<&'a str>,
+    max_seconds: Option<u32>,
+    auto_stop: bool,
+    device: Option<&'a str>,
+}
+
+#[cfg(not(feature = "voice"))]
+async fn run_listen(_dry_run: bool, _opts: &cli::RunOpts, _args: ListenArgs<'_>) -> Result<i32> {
+    bail!(voice_cmd::NO_VOICE)
+}
+
+#[cfg(feature = "voice")]
+async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) -> Result<i32> {
+    use std::io::IsTerminal;
+    let mut load_stt =
+        |vs: &voice_cmd::VoiceSettings| -> Result<Box<dyn glide_voice::Transcriber>> {
+            Ok(Box::new(glide_voice::WhisperTranscriber::load(
+                &voice_cmd::models_dir()?,
+                vs.spec,
+            )?))
+        };
+    let mut make_source = |vs: &voice_cmd::VoiceSettings| -> Box<dyn glide_voice::AudioSource> {
+        Box::new(glide_voice::CpalSource::new(
+            vs.device.clone(),
+            vs.max_seconds,
+        ))
+    };
+    listen_flow(
+        dry_run,
+        opts,
+        args,
+        ListenDeps {
+            interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            load_stt: &mut load_stt,
+            make_source: &mut make_source,
+        },
+    )
+    .await
+}
+
+/// What `glide listen` needs from the outside world, injected so the order of
+/// checks can be tested without a microphone or a model.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+struct ListenDeps<'a> {
+    /// stdin and stderr are terminals.
+    interactive: bool,
+    /// Verifies and loads the speech model.
+    load_stt:
+        &'a mut dyn FnMut(&voice_cmd::VoiceSettings) -> Result<Box<dyn glide_voice::Transcriber>>,
+    /// Builds the audio source; the microphone opens when it is started.
+    make_source: &'a mut dyn FnMut(&voice_cmd::VoiceSettings) -> Box<dyn glide_voice::AudioSource>,
+}
+
+/// Steps 1-3 of `glide listen`: terminal check, model preparation (offline
+/// enforcement) and voice settings. Touches no audio and no speech model.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+fn listen_preflight(
+    opts: &cli::RunOpts,
+    args: &ListenArgs<'_>,
+    interactive: bool,
+) -> Result<(
+    config::Config,
+    config::PreparedModel,
+    voice_cmd::VoiceSettings,
+)> {
+    // 1. Interactive terminal only (there is no --yes).
+    if !interactive {
+        bail!("glide listen needs an interactive terminal");
+    }
+    // 2. Config, offline enforcement and provider: fails fast, before the mic.
+    let (cfg, prepared) = prepare_run(opts)?;
+    // 3. Voice settings: CLI over [voice].
+    let vs = voice_cmd::voice_settings(
+        args.voice_model,
+        args.language,
+        args.max_seconds,
+        args.auto_stop,
+        args.device,
+        &cfg.voice,
+    )?;
+    Ok((cfg, prepared, vs))
+}
+
+/// `glide listen`: push-to-talk, local transcription, explicit confirmation,
+/// then the unchanged `glide do` path. Order matters: preflight (terminal,
+/// offline enforcement, settings), then the verified speech model, and only
+/// then the audio source.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+async fn listen_flow(
+    dry_run: bool,
+    opts: &cli::RunOpts,
+    args: ListenArgs<'_>,
+    deps: ListenDeps<'_>,
+) -> Result<i32> {
+    use glide_voice::{Review, StopReason, VoiceError};
+    use std::sync::mpsc::TryRecvError;
+
+    let (cfg, prepared, vs) = listen_preflight(opts, &args, deps.interactive)?;
+    // 4. Verify (SHA-256) and load the model. Never downloads.
+    let mut stt = (deps.load_stt)(&vs)?;
+
+    // 5. The one stdin reader, for push-to-talk, review and confirmations.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx
+                        .send(line.trim_end_matches(['\r', '\n']).to_string())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // 6. Push to talk.
+    eprintln!("Press Enter to start talking (Ctrl+C to quit).");
+    if rx.recv().is_err() {
+        eprintln!("glide: cancelled");
+        return Ok(130);
+    }
+    // 7. Record on this thread (cpal streams may be !Send).
+    eprintln!(
+        "● recording… press Enter to stop (max {} s)",
+        vs.max_seconds
+    );
+    let rec_opts = glide_voice::RecordOptions {
+        max_seconds: vs.max_seconds,
+        auto_stop: vs.auto_stop,
+        ..Default::default()
+    };
+    let mut mic = (deps.make_source)(&vs);
+    let recorded = glide_voice::record(mic.as_mut(), &rec_opts, &mut || {
+        !matches!(rx.try_recv(), Err(TryRecvError::Empty))
+    });
+    drop(mic);
+    let (audio, why) = recorded?;
+    let reason = match why {
+        StopReason::User => "you pressed Enter",
+        StopReason::Silence => "silence",
+        StopReason::MaxDuration => "time limit",
+        StopReason::SourceEnded => "microphone closed",
+    };
+    eprintln!("■ stopped ({reason}, {:.1} s)", audio.seconds());
+
+    // 8. Transcribe locally, then drop the audio.
+    let topts = glide_voice::TranscribeOptions {
+        language: vs.language.clone(),
+        threads: None,
+    };
+    let transcript = glide_voice::transcribe_audio(stt.as_mut(), &audio, &topts);
+    drop(audio);
+    drop(stt);
+    let transcript = match transcript {
+        Ok(t) => t,
+        Err(VoiceError::Empty) => {
+            eprintln!("glide: heard nothing");
+            return Ok(1);
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    // 9-10. Always shown; runs only on an explicit yes. Before each answer
+    // is read, type-ahead (queued lines and unread terminal input) is dropped.
+    let mut next_answer = || {
+        glide_safety::flush_tty_input();
+        while rx.try_recv().is_ok() {}
+        rx.recv().ok()
+    };
+    let review =
+        glide_voice::review_transcript(&transcript, &mut next_answer, &mut std::io::stderr());
+    let (task, edited) = match review {
+        Review::Cancelled => {
+            eprintln!("glide: cancelled");
+            return Ok(130);
+        }
+        Review::Run { task, edited } => (task, edited),
+    };
+    // 11. The unchanged agent path, with the confirmed transcript audited first.
+    execute_task(
+        TaskRun {
+            dry_run,
+            task: &task,
+            max_steps: opts.max_steps,
+            no_a11y: opts.no_a11y,
+            save: None,
+            pre_audit: Some(pre_audit_entry(&task, edited)),
+            confirmer: Some(Box::new(ChannelConfirmer::new(rx))),
+        },
+        &cfg,
+        prepared,
+    )
+    .await
+}
+
+/// The audit entry recording a confirmed spoken task.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+fn pre_audit_entry(task: &str, edited: bool) -> glide_safety::AuditEntry {
+    glide_safety::AuditEntry {
+        step: 0,
+        thought: format!(
+            "[voice] task{}: {}",
+            if edited { " (edited)" } else { "" },
+            glide_safety::strip_invisible(task)
+        ),
+        action: None,
+        risk: "n/a".into(),
+        decision: "confirmed".into(),
+        result: String::new(),
+        resolved: None,
+        targets: Vec::new(),
+    }
+}
+
+/// Asks like `TerminalConfirmer`, but reads answers from the single stdin
+/// reader `glide listen` owns (a second reader would steal lines). Lines typed
+/// before the question appeared are discarded.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+struct ChannelConfirmer {
+    rx: std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+impl ChannelConfirmer {
+    fn new(rx: std::sync::mpsc::Receiver<String>) -> Self {
+        ChannelConfirmer { rx }
+    }
+}
+
+impl glide_safety::Confirmer for ChannelConfirmer {
+    fn confirm(&mut self, question: &str) -> bool {
+        use std::io::Write;
+        eprint!("\n⚠️  {question}\n   Allow? [y/N] ");
+        let _ = std::io::stderr().flush();
+        glide_safety::flush_tty_input();
+        while self.rx.try_recv().is_ok() {}
+        match self.rx.recv() {
+            Ok(line) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
+            Err(_) => false,
+        }
+    }
+}
+
+/// One agent run of a task (typed or spoken).
+struct TaskRun<'a> {
+    dry_run: bool,
+    task: &'a str,
+    max_steps: Option<u32>,
+    no_a11y: bool,
+    /// Where to save the run as a skill, and the skill's name.
+    save: Option<(&'a std::path::Path, String)>,
+    /// Written to the audit log before the agent starts (e.g. the confirmed voice transcript).
+    pre_audit: Option<glide_safety::AuditEntry>,
+    /// Who answers risky-step questions; `None` = `TerminalConfirmer`.
+    confirmer: Option<Box<dyn glide_safety::Confirmer>>,
+}
+
+/// The agent part of `glide do`: opens the backend (only now, after the
+/// model is prepared), runs the agent, and saves the skill if asked.
+async fn execute_task(
+    t: TaskRun<'_>,
+    cfg: &config::Config,
+    prepared: config::PreparedModel,
+) -> Result<i32> {
+    use glide_capture::Capturer;
+    use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
+    use glide_input::{InputDriver, RecordingDriver};
+    use glide_safety::{AuditLog, Policy, TerminalConfirmer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let TaskRun {
+        dry_run,
+        task,
+        max_steps,
+        no_a11y,
+        save,
+        pre_audit,
+        confirmer,
+    } = t;
+    let config::PreparedModel {
+        resolved, provider, ..
+    } = prepared;
 
     let mut policy = Policy::default();
     if let Some(words) = cfg.safety.confirm_words.clone() {
@@ -313,6 +717,11 @@ async fn run_do(
     if let Some(a) = &audit {
         eprintln!("glide: audit log {}", a.path().display());
     }
+    if let (Some(a), Some(entry)) = (audit.as_mut(), &pre_audit) {
+        if let Err(e) = a.record(entry) {
+            eprintln!("glide: WARNING: audit log write failed ({e})");
+        }
+    }
     if dry_run {
         eprintln!(
             "glide: dry run: screenshots are still sent to the model; no mouse/keyboard input is performed"
@@ -343,7 +752,8 @@ async fn run_do(
         Some(i) => i.as_mut(),
         None => &mut dry_input,
     };
-    let mut confirmer = TerminalConfirmer;
+    let mut confirmer: Box<dyn glide_safety::Confirmer> =
+        confirmer.unwrap_or_else(|| Box::new(TerminalConfirmer));
     let mut records: Vec<StepRecord> = Vec::new();
     let keep = save.is_some();
     let mut on_step = |r: &StepRecord| {
@@ -357,7 +767,7 @@ async fn run_do(
         input,
         model: provider.as_ref(),
         policy: &policy,
-        confirmer: &mut confirmer,
+        confirmer: confirmer.as_mut(),
         audit: audit.as_mut(),
         cancel,
         options: AgentOptions {
@@ -384,7 +794,7 @@ async fn run_do(
             130
         }
     };
-    if let (Some((path, _)), Some(name)) = (save, skill_name) {
+    if let Some((path, name)) = save {
         if matches!(outcome, Outcome::Done(_)) {
             let saved = glide_skills::skill_from_trace(&name, task, &records)
                 .and_then(|skill| glide_skills::save(&skill, path).map(|()| skill));
@@ -575,7 +985,7 @@ fn skill_roots(
     skills_dir.into_iter().chain(cwd).collect()
 }
 
-struct RunOpts<'a> {
+struct SkillOpts<'a> {
     dry_run: bool,
     params: &'a [(String, String)],
     no_heal: bool,
@@ -586,6 +996,7 @@ struct RunOpts<'a> {
     base_url: Option<String>,
     config: Option<&'a std::path::Path>,
     no_a11y: bool,
+    offline: bool,
 }
 
 /// A capturer for runs whose steps never need the screen: it opens nothing.
@@ -651,7 +1062,7 @@ fn run_exit_code(report: &glide_skills::ReplayReport, cancelled: bool) -> i32 {
 }
 
 /// `glide run`: replay a skill file.
-async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
+async fn run_skill(path: &std::path::Path, o: SkillOpts<'_>) -> Result<i32> {
     use glide_capture::Capturer;
     use glide_input::{InputDriver, RecordingDriver};
     use glide_safety::{AuditLog, Policy, TerminalConfirmer};
@@ -671,33 +1082,30 @@ async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
         .any(|s| glide_skills::needs_screen(&s.action));
 
     let mut cfg = config::load(o.config)?;
-    if let Some(p) = o.provider {
-        cfg.model.provider = p;
-    }
-    if o.model.is_some() {
-        cfg.model.model = o.model;
-    }
-    if o.base_url.is_some() {
-        cfg.model.base_url = o.base_url;
-    }
-    // The model is only needed to heal a step with a screen target.
-    let model = if o.no_heal || !needs_screen {
+    apply_model_overrides(&mut cfg, o.provider, o.model, o.base_url);
+    let offline = o.offline || cfg.model.preset == Some(config::Preset::Offline);
+    let needs_model = !o.no_heal && needs_screen;
+    // The model is only needed to heal a step with a screen target. Offline
+    // mode is checked even when it isn't, and a violation is an error.
+    let model = if offline {
+        let prepared = prepare_and_report(&cfg.model, true)?;
+        needs_model.then(|| {
+            eprintln!(
+                "glide: healing with {:?} / {} if a target is lost",
+                prepared.resolved.provider, prepared.resolved.model
+            );
+            prepared.provider
+        })
+    } else if !needs_model {
         None
     } else {
-        let built = config::resolve(&cfg.model).and_then(|r| {
-            if config::key_withheld(&cfg.model, &r) {
-                eprintln!("glide: not sending API key to non-local plain-http endpoint");
-            }
-            let p = config::build_provider(&r)?;
-            Ok((r, p))
-        });
-        match built {
-            Ok((r, p)) => {
+        match prepare_and_report(&cfg.model, false) {
+            Ok(prepared) => {
                 eprintln!(
                     "glide: healing with {:?} / {} if a target is lost",
-                    r.provider, r.model
+                    prepared.resolved.provider, prepared.resolved.model
                 );
-                Some(p)
+                Some(prepared.provider)
             }
             Err(e) => {
                 eprintln!(
@@ -1076,11 +1484,167 @@ mod tests {
     fn no_a11y_flag_parses() {
         use clap::Parser;
         let c = Cli::try_parse_from(["glide", "do", "x", "--no-a11y"]).unwrap();
-        assert!(matches!(c.command, Command::Do { no_a11y: true, .. }));
+        assert!(matches!(&c.command, Command::Do { opts, .. } if opts.no_a11y));
         let c = Cli::try_parse_from(["glide", "mcp"]).unwrap();
         assert!(matches!(c.command, Command::Mcp { no_a11y: false, .. }));
         let c = Cli::try_parse_from(["glide", "mcp", "--no-a11y"]).unwrap();
         assert!(matches!(c.command, Command::Mcp { no_a11y: true, .. }));
+    }
+
+    fn no_listen_args() -> ListenArgs<'static> {
+        ListenArgs {
+            voice_model: None,
+            language: None,
+            max_seconds: None,
+            auto_stop: false,
+            device: None,
+        }
+    }
+
+    /// Runs `listen_flow` with counting fakes; the rejection must happen
+    /// before the speech model is loaded or any audio source is built.
+    async fn listen_rejected(opts: &cli::RunOpts, interactive: bool) -> String {
+        use std::cell::Cell;
+        let loads = Cell::new(0);
+        let sources = Cell::new(0);
+        let mut load_stt =
+            |_: &voice_cmd::VoiceSettings| -> Result<Box<dyn glide_voice::Transcriber>> {
+                loads.set(loads.get() + 1);
+                bail!("model must not be loaded")
+            };
+        let mut make_source = |_: &voice_cmd::VoiceSettings| -> Box<dyn glide_voice::AudioSource> {
+            sources.set(sources.get() + 1);
+            unreachable!("audio source must not be built")
+        };
+        let r = listen_flow(
+            true,
+            opts,
+            no_listen_args(),
+            ListenDeps {
+                interactive,
+                load_stt: &mut load_stt,
+                make_source: &mut make_source,
+            },
+        )
+        .await;
+        assert_eq!((loads.get(), sources.get()), (0, 0));
+        format!("{:#}", r.expect_err("listen must be rejected"))
+    }
+
+    #[tokio::test]
+    async fn listen_rejects_offline_violation_before_any_audio() {
+        let d = tmp_dir("listen-offline");
+        let cfg = d.join("c.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let opts = cli::RunOpts {
+            provider: Some(config::Provider::Openai),
+            model: Some("x".into()),
+            config: Some(cfg.clone()),
+            offline: true,
+            ..Default::default()
+        };
+        let e = listen_rejected(&opts, true).await;
+        assert!(e.contains("offline mode"), "{e}");
+        std::fs::write(
+            &cfg,
+            "[model]\npreset = \"offline\"\nbase_url = \"http://10.0.0.2:11434/v1\"\n",
+        )
+        .unwrap();
+        let opts = cli::RunOpts {
+            config: Some(cfg),
+            ..Default::default()
+        };
+        let e = listen_rejected(&opts, true).await;
+        assert!(e.contains("not local"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_requires_terminal_before_anything() {
+        let e = listen_rejected(&cli::RunOpts::default(), false).await;
+        assert!(e.contains("interactive terminal"), "{e}");
+    }
+
+    #[test]
+    fn listen_preflight_rejects_bad_voice_settings() {
+        let d = tmp_dir("listen-voice");
+        let cfg = d.join("c.toml");
+        std::fs::write(&cfg, "[voice]\nmodel = \"base.en\"\nlanguage = \"de\"\n").unwrap();
+        let opts = cli::RunOpts {
+            config: Some(cfg),
+            ..Default::default()
+        };
+        let e = match listen_preflight(&opts, &no_listen_args(), true) {
+            Ok(_) => panic!("base.en + de must be rejected"),
+            Err(e) => e,
+        };
+        assert!(e.to_string().contains("English-only"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn mcp_warns_under_offline_preset() {
+        let mut m = config::ModelConfig::default();
+        assert!(mcp_offline_note(&m).is_none());
+        m.preset = Some(config::Preset::Offline);
+        let n = mcp_offline_note(&m).unwrap();
+        assert!(n.contains("MCP client"), "{n}");
+    }
+
+    #[test]
+    fn pre_audit_entry_text() {
+        let e = pre_audit_entry("open the calculator", false);
+        assert_eq!(e.thought, "[voice] task: open the calculator");
+        assert_eq!((e.step, e.decision.as_str()), (0, "confirmed"));
+        assert!(e.action.is_none());
+        let e = pre_audit_entry("open \u{202E}firefox\x1b", true);
+        assert_eq!(e.thought, "[voice] task (edited): open firefox");
+    }
+
+    #[test]
+    fn channel_confirmer_drains_type_ahead() {
+        use glide_safety::Confirmer;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send("y".to_string()).unwrap();
+        let mut c = ChannelConfirmer::new(rx);
+        // A line typed before the question is discarded; then EOF means no.
+        drop(tx);
+        assert!(!c.confirm("delete everything?"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut c = ChannelConfirmer::new(rx);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(" YES ".to_string()).unwrap();
+        });
+        assert!(c.confirm("q"));
+    }
+
+    #[test]
+    fn listen_and_voice_parse() {
+        use clap::Parser;
+        let c = Cli::try_parse_from([
+            "glide",
+            "listen",
+            "--offline",
+            "--voice-model",
+            "tiny",
+            "--max-seconds",
+            "9",
+            "--auto-stop",
+        ])
+        .unwrap();
+        assert!(matches!(
+            &c.command,
+            Command::Listen { opts, voice_model: Some(m), max_seconds: Some(9), auto_stop: true, .. }
+                if opts.offline && m == "tiny"
+        ));
+        let c =
+            Cli::try_parse_from(["glide", "voice", "download-model", "base", "--force"]).unwrap();
+        assert!(matches!(
+            &c.command,
+            Command::Voice { cmd: cli::VoiceCmd::DownloadModel { name, force: true, .. } } if name == "base"
+        ));
     }
 
     #[test]

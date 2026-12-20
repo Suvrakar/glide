@@ -246,3 +246,194 @@ fn run_rejects_unknown_param() {
         .stderr(predicate::str::contains("nope"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Runs `glide` with config and data dirs in a fresh temp dir, so the
+/// developer's real config can't interfere.
+fn isolated(tag: &str) -> (Command, std::path::PathBuf) {
+    let tmp = std::env::temp_dir().join(format!("glide-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut c = glide();
+    c.env("XDG_CONFIG_HOME", tmp.join("config"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("HOME", &tmp)
+        .env("GLIDE_BACKEND", "x11")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("GLIDE_API_KEY");
+    (c, tmp)
+}
+
+#[test]
+fn do_offline_rejects_openai() {
+    let (mut c, tmp) = isolated("off-openai");
+    c.args([
+        "do",
+        "--offline",
+        "--provider",
+        "openai",
+        "--model",
+        "x",
+        "t",
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicate::str::contains("offline mode"))
+    .stderr(predicate::str::contains("provider = \"ollama\""));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn do_offline_rejects_remote_base_url() {
+    let (mut c, tmp) = isolated("off-remote");
+    c.args([
+        "do",
+        "--offline",
+        "--provider",
+        "ollama",
+        "--base-url",
+        "http://example.com:11434/v1",
+        "t",
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicate::str::contains("not local"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn do_offline_preset_in_config_is_enforced() {
+    let (mut c, tmp) = isolated("off-preset");
+    let cfg = tmp.join("glide.toml");
+    std::fs::write(
+        &cfg,
+        "[model]\npreset = \"offline\"\nprovider = \"anthropic\"\n",
+    )
+    .unwrap();
+    c.args(["do", "t", "--config"])
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("offline mode needs provider"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn do_help_lists_offline() {
+    glide()
+        .args(["do", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--offline"))
+        .stdout(predicate::str::contains("nothing leaves this machine"));
+}
+
+#[test]
+fn run_offline_rejects_cloud_provider() {
+    let (mut c, tmp) = isolated("run-off");
+    let skill = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/examples/new-text-note.yaml");
+    c.args(["--dry-run", "run"])
+        .arg(&skill)
+        .args([
+            "--param",
+            "title=x",
+            "--offline",
+            "--provider",
+            "openai",
+            "--model",
+            "x",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("offline mode"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn listen_help_lists_flags() {
+    glide()
+        .args(["listen", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--offline"))
+        .stdout(predicate::str::contains("--voice-model"))
+        .stdout(predicate::str::contains("--max-seconds"))
+        .stdout(predicate::str::contains("--auto-stop"));
+}
+
+#[test]
+fn voice_list_shows_models() {
+    let (mut c, tmp) = isolated("voice-list");
+    c.args(["voice", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("not installed"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn download_unknown_model_fails() {
+    let (mut c, tmp) = isolated("voice-dl");
+    c.args(["voice", "download-model", "huge"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("tiny, base, small"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(not(feature = "voice"))]
+#[test]
+fn listen_without_feature_explains() {
+    let (mut c, tmp) = isolated("listen-nofeat");
+    c.arg("listen")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--features voice"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(not(feature = "voice"))]
+#[test]
+fn voice_transcribe_and_devices_without_feature_explain() {
+    for args in [
+        &["voice", "devices"][..],
+        &["voice", "transcribe", "x.wav"][..],
+    ] {
+        let (mut c, tmp) = isolated("voice-nofeat");
+        c.args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("--features voice"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+/// The TTY check runs first, so the microphone is never opened (stdin is a pipe here).
+#[cfg(feature = "voice")]
+#[test]
+fn listen_requires_tty() {
+    let (mut c, tmp) = isolated("listen-tty");
+    c.arg("listen")
+        .write_stdin("")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("interactive terminal"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn download_refused_under_offline_preset_before_network() {
+    let (mut c, tmp) = isolated("voice-dl-offline");
+    std::fs::create_dir_all(tmp.join("config/glide")).unwrap();
+    let cfg = tmp.join("config/glide/config.toml");
+    std::fs::write(&cfg, "[model]\npreset = \"offline\"\n").unwrap();
+    // GLIDE_CONFIG works on every OS (macOS/Windows ignore XDG_CONFIG_HOME).
+    c.env("GLIDE_CONFIG", &cfg)
+        .args(["voice", "download-model", "base"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--allow-online"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

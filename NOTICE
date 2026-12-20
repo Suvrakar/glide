@@ -4,3 +4,16 @@ This product includes software developed by third parties.
 crates/glide-portal/src/frames.rs contains code adapted from xcap
 (https://github.com/nashaofu/xcap), licensed under the Apache License 2.0.
 Copyright (c) nashaofu.
+
+When built with the `voice` feature, Glide statically links whisper.cpp and
+ggml (https://github.com/ggml-org/whisper.cpp), MIT License,
+Copyright (c) 2023-2024 The ggml authors; the full license text is in
+LICENSES/whisper.cpp-MIT.txt. Rust bindings: whisper-rs
+(https://codeberg.org/tazz4843/whisper-rs), Unlicense.
+
+Glide uses cpal (https://github.com/RustAudio/cpal, `voice` feature) and
+hound (https://github.com/ruuda/hound), both licensed under the Apache
+License 2.0.
+
+Whisper model weights (downloaded only by `glide voice download-model`, never
+bundled) are released by OpenAI under the MIT License.

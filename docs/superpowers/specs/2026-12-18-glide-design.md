@@ -93,6 +93,8 @@ steps:
 - **Malicious or compromised MCP client** (`glide mcp`). The client chooses every action and writes the `intent` shown to the human; that intent is self-reported, and the risk heuristic reads it, so a client can describe a risky step innocently. Where the accessibility tree is available, point actions are also classified against the name of the element under them (fresh snapshot per action), which the client does not control; the same gaps as above apply. Actions that don't match the heuristic run without a dialog, up to the action cap. Mitigations: risky actions need a desktop dialog that shows the exact action first (actions too long to show in full are denied) and the client's intent last, quoted; a per-session action cap (`--max-actions`) and dialog cap (50); after 3 consecutive declines/denials all further actions are refused until restart; calls cancelled before the worker starts them are skipped and queued calls never run after the client disconnects; every action is audited. Recommendation: connect only trusted clients and keep `--max-actions` low.
 - **Wayland portal restore token.** After the user approves screen capture + remote control once, the portal's restore token is saved to `<data dir>/glide/portal-restore-token` (`~/.local/share/glide/` on Linux). It grants remote control without a dialog to any same-user process that can read it and launch in the same app scope (for unsandboxed apps, effectively any process of that user). Mitigations: the file is 0600 and written atomically; capture-only commands (`glide shot`, dry runs) use a plain ScreenCast session that never reads, writes or creates a token; `[safety] remember_portal_permission = false` disables persistence and deletes the file; deleting the file revokes Glide's reuse (documented in the README); GNOME shows its screen-sharing indicator while a session is live. Known gaps: the desktop may keep its own record of the grant after the file is deleted, and same-user processes are not a security boundary on most desktops anyway.
 - **Malicious skill files** (`glide run`, MCP `run_skill`). A skill is untrusted input, treated like a model reply: each step is validated, classified by the policy (its intent is the "thought"), confirmed when risky and audited; there is no option to skip confirmations. Healed steps are also judged on the model's reply and are always printed. Over MCP, skill paths are confined to the skills directory or the working directory (canonicalized; `..` and symlink escapes refused), healing is off, and steps count toward the action cap. Where the accessibility tree is available (Phase 4a), replayed point steps are also classified against the element under them, both in `glide run` and over MCP (stricter only). Skill files hold point targets only: element targets are rejected when a skill is loaded, and `glide do --save` stores an element click as the screenshot point it resolved to. Known gap: as with MCP intents, a skill's intent text is self-reported, so a risky step can be described innocently.
+- **Voice transcripts** (`glide listen`). Speech can be misheard, or injected by audio playing nearby (a video, a call, another person). Mitigations: the transcript is treated as untrusted input like a typed task: whisper's non-speech tags, control, bidi and zero-width characters are removed and it is capped at 500 characters; it is always shown and runs only after an explicit `y` (an edited task is shown and confirmed again); lines typed before each prompt appeared are drained (and on Unix, unread terminal input is flushed); there is no `--yes` and no non-interactive mode; the task then gets the unchanged agent safety path (policy, local confirmation, step limit, audit), and the audit log records the confirmed text. Audio stays in memory and is never written or sent. Model files are pinned by URL (fixed Hugging Face commit) and SHA-256, downloaded only by `glide voice download-model` (HTTPS-only, redirects too), and verified again before every load; whisper.cpp only parses the exact verified bytes. Known gap: the user may confirm without reading.
+- **Offline mode** (`--offline`, `[model] preset = "offline"`). Guarantees: provider must be Ollama and the base URL a loopback host (`localhost`, `127.0.0.0/8`, `::1`, parsed with a real URL parser so userinfo and look-alike hosts are rejected); violations are errors, never rewritten; the model client ignores proxy environment variables, refuses redirects and pins `localhost` to 127.0.0.1 and ::1 without DNS; speech-to-text is local and nothing is downloaded; all checks run before any capture backend, portal dialog or microphone opens. Limits: it can't vouch for other software on the machine, for an Ollama configured to forward to the cloud, or for the explicitly online `glide voice download-model`.
 - **Secrets in the audit log.** Thoughts and typed text are logged verbatim and may contain passwords. Mitigation: the log is created owner-only (0600) on Unix. Known gaps: no redaction, and Windows uses the default ACL of the user's data directory.
 
 ## 5. Error Handling
@@ -114,11 +116,19 @@ model = "qwen2.5-vl:7b"
 base_url = "http://localhost:11434"
 # api_key = "..."         # key precedence: GLIDE_API_KEY > api_key > provider env var;
 #                          # OPENAI_API_KEY / GEMINI_API_KEY are only sent to their default endpoints
+# preset = "offline"       # local loopback Ollama only; no proxies, no redirects (Phase 5)
 
 [safety]
 confirm_words = ["delete", "send", "purchase", "submit"]   # replaces the built-in list
 allowed_apps = []          # empty = all
 max_steps = 50
+
+[voice]                    # glide listen (Phase 5)
+model = "base"             # tiny | base | small | tiny.en | base.en | small.en
+language = "auto"          # or a code such as en, de
+max_seconds = 30           # 1-300
+auto_stop = false          # also stop after 1.5 s of silence
+# device = "USB"           # part of the microphone name
 ```
 
 ## 7. Testing
@@ -138,7 +148,7 @@ max_steps = 50
 | 2 MCP | `glide-mcp` stdio server, docs for Claude Code/Codex/Cursor | v0.3 (first public launch) |
 | 3 Skills | `glide record`, `glide run`, self-healing replay | v0.4 (Show HN launch) |
 | 4 A11y + UI | `glide-a11y` on 3 OSes, egui overlay, Confirm dialog, hotkeys | v0.5 |
-| 5 Voice + Offline | `glide-voice`, offline preset | v0.6 |
+| 5 Voice + Offline | `glide-voice`, offline preset | v0.6 ✅ done (real-hardware voice verification pending) |
 | 6 Polish | Install scripts, `cargo-dist` releases, docs site, community skills repo | v1.0 |
 
 Each phase gets its own implementation plan in `docs/superpowers/plans/`.
