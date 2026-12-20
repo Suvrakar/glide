@@ -26,6 +26,25 @@ impl OpenAiCompat {
     }
 }
 
+impl OpenAiCompat {
+    /// Offline-safe client: rejects a non-loopback `base_url` (`ModelError::Config`),
+    /// ignores HTTP(S)_PROXY/ALL_PROXY, never follows redirects, resolves
+    /// `localhost` to 127.0.0.1 without DNS, 300 s timeout.
+    pub fn local(
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        model: impl Into<String>,
+    ) -> Result<OpenAiCompat, ModelError> {
+        let base_url = base_url.into();
+        Ok(OpenAiCompat {
+            http: crate::local_http_client(&base_url)?,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            model: model.into(),
+        })
+    }
+}
+
 pub fn build_body(model: &str, req: &ModelRequest) -> Value {
     let mut messages = vec![json!({"role": "system", "content": req.system})];
     for m in &req.messages {
@@ -166,6 +185,66 @@ mod tests {
             .await;
         let p = OpenAiCompat::new(format!("{}/v1/", server.uri()), Some("k".into()), "m");
         assert_eq!(p.complete(&req()).await.unwrap(), "ok");
+    }
+
+    #[test]
+    fn local_rejects_remote_base_url() {
+        for u in [
+            "http://192.168.1.5:11434/v1",
+            "https://api.openai.com/v1",
+            "http://localhost@evil.com/v1",
+        ] {
+            assert!(
+                matches!(
+                    OpenAiCompat::local(u, None, "m"),
+                    Err(ModelError::Config(_))
+                ),
+                "{u}"
+            );
+        }
+    }
+
+    fn ok_reply() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":"ok"}}]}))
+    }
+
+    #[tokio::test]
+    async fn local_reaches_localhost_via_pinned_resolve() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ok_reply())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let port = server.address().port();
+        let p = OpenAiCompat::local(format!("http://localhost:{port}/v1"), None, "m").unwrap();
+        assert_eq!(p.complete(&req()).await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn local_does_not_follow_redirects() {
+        let b = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ok_reply())
+            .mount(&b)
+            .await;
+        let a = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/v1/chat/completions", b.uri())),
+            )
+            .mount(&a)
+            .await;
+        let local = OpenAiCompat::local(format!("{}/v1", a.uri()), None, "m").unwrap();
+        let r = local.complete(&req()).await;
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(b.received_requests().await.unwrap().len(), 0);
+        // Sanity: the ordinary client follows the redirect to B.
+        let normal = OpenAiCompat::new(format!("{}/v1", a.uri()), None, "m");
+        let _ = normal.complete(&req()).await;
+        assert!(!b.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

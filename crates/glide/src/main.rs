@@ -12,28 +12,18 @@ async fn main() -> Result<()> {
 
     if let Command::Do {
         task,
-        provider,
-        model,
-        base_url,
-        max_steps,
-        config,
+        opts,
         save,
         name,
         force,
-        no_a11y,
     } = &cli.command
     {
         let code = match run_do(
             cli.dry_run,
             task,
-            *provider,
-            model.clone(),
-            base_url.clone(),
-            *max_steps,
-            config.as_deref(),
+            opts,
             save.as_deref().map(|p| (p, name.as_deref())),
             *force,
-            *no_a11y,
         )
         .await
         {
@@ -60,9 +50,10 @@ async fn main() -> Result<()> {
         base_url,
         config,
         no_a11y,
+        offline,
     } = &cli.command
     {
-        let opts = RunOpts {
+        let opts = SkillOpts {
             dry_run: cli.dry_run,
             params,
             no_heal: *no_heal,
@@ -73,6 +64,7 @@ async fn main() -> Result<()> {
             base_url: base_url.clone(),
             config: config.as_deref(),
             no_a11y: *no_a11y,
+            offline: *offline,
         };
         let code = match run_skill(path, opts).await {
             Ok(code) => code,
@@ -233,26 +225,13 @@ async fn run_mcp(
     serve_stdio(server).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_do(
     dry_run: bool,
     task: &str,
-    provider: Option<config::Provider>,
-    model: Option<String>,
-    base_url: Option<String>,
-    max_steps: Option<u32>,
-    config_path: Option<&std::path::Path>,
+    opts: &cli::RunOpts,
     save: Option<(&std::path::Path, Option<&str>)>,
     force: bool,
-    no_a11y: bool,
 ) -> Result<i32> {
-    use glide_capture::Capturer;
-    use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
-    use glide_input::{InputDriver, RecordingDriver};
-    use glide_safety::{AuditLog, Policy, TerminalConfirmer};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-
     let skill_name = save.map(|(path, name)| skill_name(path, name));
     if let Some(n) = &skill_name {
         if n.trim().is_empty() || n.chars().count() > glide_skills::MAX_NAME_CHARS {
@@ -265,7 +244,29 @@ async fn run_do(
     if let Some((path, _)) = save {
         check_save_path(path, force).map_err(anyhow::Error::msg)?;
     }
-    let mut cfg = config::load(config_path)?;
+    let (cfg, prepared) = prepare_run(opts)?;
+    execute_task(
+        TaskRun {
+            dry_run,
+            task,
+            max_steps: opts.max_steps,
+            no_a11y: opts.no_a11y,
+            save: save.zip(skill_name).map(|((p, _), n)| (p, n)),
+            pre_audit: None,
+        },
+        &cfg,
+        prepared,
+    )
+    .await
+}
+
+/// Applies CLI model overrides to the loaded config.
+fn apply_model_overrides(
+    cfg: &mut config::Config,
+    provider: Option<config::Provider>,
+    model: Option<String>,
+    base_url: Option<String>,
+) {
     if let Some(p) = provider {
         cfg.model.provider = p;
     }
@@ -275,11 +276,78 @@ async fn run_do(
     if base_url.is_some() {
         cfg.model.base_url = base_url;
     }
-    let resolved = config::resolve(&cfg.model)?;
-    if config::key_withheld(&cfg.model, &resolved) {
+}
+
+/// Loads config, applies CLI overrides and prepares the model (enforcing
+/// offline mode). Opens no backend, portal or microphone.
+fn prepare_run(opts: &cli::RunOpts) -> Result<(config::Config, config::PreparedModel)> {
+    let mut cfg = config::load(opts.config.as_deref())?;
+    apply_model_overrides(
+        &mut cfg,
+        opts.provider,
+        opts.model.clone(),
+        opts.base_url.clone(),
+    );
+    let prepared = prepare_and_report(&cfg.model, opts.offline)?;
+    Ok((cfg, prepared))
+}
+
+/// `config::prepare_model` plus the user-facing notes about the key and offline mode.
+fn prepare_and_report(m: &config::ModelConfig, offline: bool) -> Result<config::PreparedModel> {
+    let prepared = config::prepare_model(m, offline)?;
+    if config::key_withheld(m, &prepared.resolved) {
         eprintln!("glide: not sending API key to non-local plain-http endpoint");
     }
-    let provider = config::build_provider(&resolved)?;
+    if prepared.offline {
+        eprintln!("{}", offline_note(&prepared.resolved.base_url));
+    }
+    Ok(prepared)
+}
+
+fn offline_note(base_url: &str) -> String {
+    format!(
+        "glide: offline mode: Ollama at {} (no proxies, no redirects; nothing leaves this machine)",
+        glide_safety::sanitize(base_url, 200)
+    )
+}
+
+/// One agent run of a task (typed or spoken).
+struct TaskRun<'a> {
+    dry_run: bool,
+    task: &'a str,
+    max_steps: Option<u32>,
+    no_a11y: bool,
+    /// Where to save the run as a skill, and the skill's name.
+    save: Option<(&'a std::path::Path, String)>,
+    /// Written to the audit log before the agent starts (e.g. the confirmed voice transcript).
+    pre_audit: Option<glide_safety::AuditEntry>,
+}
+
+/// The agent part of `glide do`: opens the backend (only now, after the
+/// model is prepared), runs the agent, and saves the skill if asked.
+async fn execute_task(
+    t: TaskRun<'_>,
+    cfg: &config::Config,
+    prepared: config::PreparedModel,
+) -> Result<i32> {
+    use glide_capture::Capturer;
+    use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
+    use glide_input::{InputDriver, RecordingDriver};
+    use glide_safety::{AuditLog, Policy, TerminalConfirmer};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let TaskRun {
+        dry_run,
+        task,
+        max_steps,
+        no_a11y,
+        save,
+        pre_audit,
+    } = t;
+    let config::PreparedModel {
+        resolved, provider, ..
+    } = prepared;
 
     let mut policy = Policy::default();
     if let Some(words) = cfg.safety.confirm_words.clone() {
@@ -312,6 +380,11 @@ async fn run_do(
     };
     if let Some(a) = &audit {
         eprintln!("glide: audit log {}", a.path().display());
+    }
+    if let (Some(a), Some(entry)) = (audit.as_mut(), &pre_audit) {
+        if let Err(e) = a.record(entry) {
+            eprintln!("glide: WARNING: audit log write failed ({e})");
+        }
     }
     if dry_run {
         eprintln!(
@@ -384,7 +457,7 @@ async fn run_do(
             130
         }
     };
-    if let (Some((path, _)), Some(name)) = (save, skill_name) {
+    if let Some((path, name)) = save {
         if matches!(outcome, Outcome::Done(_)) {
             let saved = glide_skills::skill_from_trace(&name, task, &records)
                 .and_then(|skill| glide_skills::save(&skill, path).map(|()| skill));
@@ -575,7 +648,7 @@ fn skill_roots(
     skills_dir.into_iter().chain(cwd).collect()
 }
 
-struct RunOpts<'a> {
+struct SkillOpts<'a> {
     dry_run: bool,
     params: &'a [(String, String)],
     no_heal: bool,
@@ -586,6 +659,7 @@ struct RunOpts<'a> {
     base_url: Option<String>,
     config: Option<&'a std::path::Path>,
     no_a11y: bool,
+    offline: bool,
 }
 
 /// A capturer for runs whose steps never need the screen: it opens nothing.
@@ -646,7 +720,7 @@ fn run_exit_code(report: &glide_skills::ReplayReport, cancelled: bool) -> i32 {
 }
 
 /// `glide run`: replay a skill file.
-async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
+async fn run_skill(path: &std::path::Path, o: SkillOpts<'_>) -> Result<i32> {
     use glide_capture::Capturer;
     use glide_input::{InputDriver, RecordingDriver};
     use glide_safety::{AuditLog, Policy, TerminalConfirmer};
@@ -666,33 +740,30 @@ async fn run_skill(path: &std::path::Path, o: RunOpts<'_>) -> Result<i32> {
         .any(|s| glide_skills::needs_screen(&s.action));
 
     let mut cfg = config::load(o.config)?;
-    if let Some(p) = o.provider {
-        cfg.model.provider = p;
-    }
-    if o.model.is_some() {
-        cfg.model.model = o.model;
-    }
-    if o.base_url.is_some() {
-        cfg.model.base_url = o.base_url;
-    }
-    // The model is only needed to heal a step with a screen target.
-    let model = if o.no_heal || !needs_screen {
+    apply_model_overrides(&mut cfg, o.provider, o.model, o.base_url);
+    let offline = o.offline || cfg.model.preset == Some(config::Preset::Offline);
+    let needs_model = !o.no_heal && needs_screen;
+    // The model is only needed to heal a step with a screen target. Offline
+    // mode is checked even when it isn't, and a violation is an error.
+    let model = if offline {
+        let prepared = prepare_and_report(&cfg.model, true)?;
+        needs_model.then(|| {
+            eprintln!(
+                "glide: healing with {:?} / {} if a target is lost",
+                prepared.resolved.provider, prepared.resolved.model
+            );
+            prepared.provider
+        })
+    } else if !needs_model {
         None
     } else {
-        let built = config::resolve(&cfg.model).and_then(|r| {
-            if config::key_withheld(&cfg.model, &r) {
-                eprintln!("glide: not sending API key to non-local plain-http endpoint");
-            }
-            let p = config::build_provider(&r)?;
-            Ok((r, p))
-        });
-        match built {
-            Ok((r, p)) => {
+        match prepare_and_report(&cfg.model, false) {
+            Ok(prepared) => {
                 eprintln!(
                     "glide: healing with {:?} / {} if a target is lost",
-                    r.provider, r.model
+                    prepared.resolved.provider, prepared.resolved.model
                 );
-                Some(p)
+                Some(prepared.provider)
             }
             Err(e) => {
                 eprintln!(
@@ -1062,7 +1133,7 @@ mod tests {
     fn no_a11y_flag_parses() {
         use clap::Parser;
         let c = Cli::try_parse_from(["glide", "do", "x", "--no-a11y"]).unwrap();
-        assert!(matches!(c.command, Command::Do { no_a11y: true, .. }));
+        assert!(matches!(&c.command, Command::Do { opts, .. } if opts.no_a11y));
         let c = Cli::try_parse_from(["glide", "mcp"]).unwrap();
         assert!(matches!(c.command, Command::Mcp { no_a11y: false, .. }));
         let c = Cli::try_parse_from(["glide", "mcp", "--no-a11y"]).unwrap();

@@ -15,6 +15,13 @@ pub enum Provider {
     Gemini,
 }
 
+/// Named model presets. `offline`: local Ollama only, nothing leaves the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    Offline,
+}
+
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ModelConfig {
@@ -22,6 +29,33 @@ pub struct ModelConfig {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
+    pub preset: Option<Preset>,
+}
+
+/// `[voice]`: local speech-to-text for `glide listen`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// Whisper model name (see `glide voice list`).
+    pub model: String,
+    /// Spoken language code, or "auto".
+    pub language: String,
+    pub max_seconds: u32,
+    pub auto_stop: bool,
+    /// Part of the microphone's name; default device if unset.
+    pub device: Option<String>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        VoiceConfig {
+            model: "base".into(),
+            language: "auto".into(),
+            max_seconds: 30,
+            auto_stop: false,
+            device: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,6 +84,7 @@ impl Default for SafetyConfig {
 pub struct Config {
     pub model: ModelConfig,
     pub safety: SafetyConfig,
+    pub voice: VoiceConfig,
 }
 
 #[derive(Clone, PartialEq)]
@@ -75,6 +110,7 @@ impl std::fmt::Debug for ModelConfig {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("api_key", &format_args!("{}", redacted(&self.api_key)))
+            .field("preset", &self.preset)
             .finish()
     }
 }
@@ -123,11 +159,8 @@ fn real_env(var: &str) -> Option<String> {
     std::env::var(var).ok()
 }
 
-pub fn resolve(cfg: &ModelConfig) -> Result<Resolved> {
-    resolve_with(cfg, &real_env)
-}
-
-/// `resolve` with environment lookups injected, so tests are deterministic.
+/// Resolves the model settings; environment lookups are injected so tests are
+/// deterministic (`prepare_model` passes the real environment).
 pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved> {
     let get = |var: &str| env(var).filter(|k| !k.is_empty());
     // GLIDE_API_KEY > config api_key > provider env var (only for the provider's own host).
@@ -192,23 +225,12 @@ pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> 
 
 /// An Ollama key may only go over https, or to a loopback host.
 fn key_safe_for_ollama(base_url: &str) -> bool {
-    let url = base_url.trim().to_ascii_lowercase();
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
+    let url = base_url.trim();
+    let has_scheme = |scheme: &str| {
+        url.get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit('@').next().unwrap_or("");
-    let host = if hostport.starts_with('[') {
-        hostport
-            .split_once(']')
-            .map_or("", |(h, _)| &hostport[..=h.len()])
-    } else {
-        hostport.split(':').next().unwrap_or("")
-    };
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+    has_scheme("https://") || (has_scheme("http://") && glide_models::is_loopback_url(url))
 }
 
 /// True when an Ollama API key was configured but `resolve` dropped it.
@@ -217,6 +239,76 @@ pub fn key_withheld(cfg: &ModelConfig, r: &Resolved) -> bool {
         && r.api_key.is_none()
         && (cfg.api_key.as_deref().is_some_and(|k| !k.is_empty())
             || real_env("GLIDE_API_KEY").is_some_and(|k| !k.is_empty()))
+}
+
+/// Error (never rewrite) unless the provider is Ollama at a loopback base URL.
+pub fn enforce_offline(r: &Resolved) -> Result<()> {
+    check_offline_provider(r.provider)?;
+    if !glide_models::is_loopback_url(&r.base_url) {
+        bail!(
+            "offline mode only allows a local Ollama (localhost, 127.0.0.1, ::1); base_url {} is not local",
+            glide_safety::sanitize(&r.base_url, 200)
+        );
+    }
+    Ok(())
+}
+
+fn check_offline_provider(p: Provider) -> Result<()> {
+    if p != Provider::Ollama {
+        bail!(
+            "offline mode needs provider = \"ollama\" (got {}); pass --provider ollama or remove --offline / preset",
+            format!("{p:?}").to_lowercase()
+        );
+    }
+    Ok(())
+}
+
+/// A model ready for a run.
+pub struct PreparedModel {
+    pub resolved: Resolved,
+    pub provider: Box<dyn ModelProvider>,
+    /// Offline mode is on (flag or preset): the provider is a local-only client.
+    pub offline: bool,
+}
+
+/// The only way to build a provider for a run: resolve, then either enforce
+/// offline and build `OpenAiCompat::local`, or `build_provider`.
+pub fn prepare_model(cfg: &ModelConfig, offline_flag: bool) -> Result<PreparedModel> {
+    prepare_model_with(cfg, offline_flag, &real_env)
+}
+
+/// `prepare_model` with environment lookups injected.
+pub fn prepare_model_with(
+    cfg: &ModelConfig,
+    offline_flag: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PreparedModel> {
+    let offline = offline_flag || cfg.preset == Some(Preset::Offline);
+    if !offline {
+        let resolved = resolve_with(cfg, env)?;
+        let provider = build_provider(&resolved)?;
+        return Ok(PreparedModel {
+            resolved,
+            provider,
+            offline,
+        });
+    }
+    // Checked before resolving, so a cloud provider fails with the offline
+    // error rather than e.g. "needs a model".
+    check_offline_provider(cfg.provider)?;
+    let resolved = resolve_with(cfg, env)?;
+    enforce_offline(&resolved)?;
+    let provider = OpenAiCompat::local(
+        &resolved.base_url,
+        resolved.api_key.clone(),
+        &resolved.model,
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    Ok(PreparedModel {
+        resolved,
+        provider: Box::new(provider),
+        offline,
+    })
 }
 
 pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
@@ -259,7 +351,7 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
 mod tests {
     use super::*;
 
-    /// Shadows `super::resolve` so tests never depend on the ambient environment.
+    /// Resolves with an empty environment, so tests never depend on the ambient one.
     fn resolve(m: &ModelConfig) -> Result<Resolved> {
         resolve_with(m, &|_| None)
     }
@@ -270,7 +362,122 @@ mod tests {
             model: None,
             base_url: None,
             api_key: None,
+            preset: None,
         }
+    }
+
+    fn prepare(m: &ModelConfig, offline: bool) -> Result<PreparedModel> {
+        prepare_model_with(m, offline, &|_| None)
+    }
+
+    fn err_of(r: Result<PreparedModel>) -> String {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn parses_offline_preset_and_voice_section() {
+        let c: Config = toml::from_str(
+            "[model]\npreset = \"offline\"\n\n[voice]\nmodel = \"small.en\"\nmax_seconds = 10\n",
+        )
+        .unwrap();
+        assert_eq!(c.model.preset, Some(Preset::Offline));
+        assert_eq!(c.voice.model, "small.en");
+        assert_eq!(c.voice.max_seconds, 10);
+        assert_eq!(c.voice.language, "auto");
+        assert!(toml::from_str::<Config>("[model]\npreset = \"cloud\"\n").is_err());
+    }
+
+    #[test]
+    fn voice_defaults() {
+        let v = Config::default().voice;
+        assert_eq!(
+            (
+                v.model.as_str(),
+                v.language.as_str(),
+                v.max_seconds,
+                v.auto_stop
+            ),
+            ("base", "auto", 30, false)
+        );
+        assert_eq!(v.device, None);
+    }
+
+    #[test]
+    fn offline_accepts_default_ollama() {
+        let p = prepare(&mc(Provider::Ollama), true).unwrap();
+        assert!(p.offline);
+        assert_eq!(p.resolved.base_url, "http://localhost:11434/v1");
+        assert!(!prepare(&mc(Provider::Ollama), false).unwrap().offline);
+        let mut m = mc(Provider::Ollama);
+        m.base_url = Some("http://[::1]:11434/v1".into());
+        assert!(prepare(&m, true).unwrap().offline);
+    }
+
+    #[test]
+    fn offline_rejects_cloud_providers() {
+        for (p, name) in [
+            (Provider::Openai, "openai"),
+            (Provider::Anthropic, "anthropic"),
+            (Provider::Gemini, "gemini"),
+        ] {
+            let mut m = mc(p);
+            m.model = Some("x".into());
+            m.api_key = Some("k".into());
+            let e = err_of(prepare(&m, true));
+            assert!(e.contains("provider = \"ollama\""), "{e}");
+            assert!(e.contains(&format!("(got {name})")), "{e}");
+        }
+        // Even without a model, the offline error comes first.
+        let e = err_of(prepare(&mc(Provider::Openai), true));
+        assert_eq!(
+            e,
+            "offline mode needs provider = \"ollama\" (got openai); pass --provider ollama or remove --offline / preset"
+        );
+    }
+
+    #[test]
+    fn offline_rejects_remote_ollama() {
+        let mut m = mc(Provider::Ollama);
+        m.base_url = Some("http://192.168.1.5:11434/v1".into());
+        let e = err_of(prepare(&m, true));
+        assert_eq!(
+            e,
+            "offline mode only allows a local Ollama (localhost, 127.0.0.1, ::1); base_url http://192.168.1.5:11434/v1 is not local"
+        );
+        for u in [
+            "http://0.0.0.0:11434/v1",
+            "http://localhost.evil.com/v1",
+            "http://localhost@evil.com/v1",
+        ] {
+            m.base_url = Some(u.into());
+            assert!(err_of(prepare(&m, true)).contains("not local"), "{u}");
+        }
+    }
+
+    #[test]
+    fn preset_in_config_is_offline_without_flag() {
+        let mut m = mc(Provider::Openai);
+        m.model = Some("x".into());
+        m.api_key = Some("k".into());
+        m.preset = Some(Preset::Offline);
+        assert!(err_of(prepare(&m, false)).contains("offline mode"));
+        let mut o = mc(Provider::Ollama);
+        o.preset = Some(Preset::Offline);
+        assert!(prepare(&o, false).unwrap().offline);
+    }
+
+    #[test]
+    fn enforce_offline_checks_resolved() {
+        let mut r = resolve(&mc(Provider::Ollama)).unwrap();
+        assert!(enforce_offline(&r).is_ok());
+        r.base_url = "https://ollama.example.com/v1".into();
+        assert!(enforce_offline(&r).is_err());
+        r.base_url = "http://127.0.0.1:11434/v1".into();
+        r.provider = Provider::Openai;
+        assert!(enforce_offline(&r).is_err());
     }
 
     #[test]
@@ -416,6 +623,9 @@ mod tests {
             );
         }
         m.base_url = Some("http://localhost.evil.com/v1".into());
+        assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
+        // Multibyte input must not panic.
+        m.base_url = Some("htt€://localhost/v1".into());
         assert_eq!(resolve_with(&m, &e).unwrap().api_key, None);
     }
 

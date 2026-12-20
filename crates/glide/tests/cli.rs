@@ -240,3 +240,106 @@ fn run_rejects_unknown_param() {
         .stderr(predicate::str::contains("nope"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Runs `glide` with config and data dirs in a fresh temp dir, so the
+/// developer's real config can't interfere.
+fn isolated(tag: &str) -> (Command, std::path::PathBuf) {
+    let tmp = std::env::temp_dir().join(format!("glide-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut c = glide();
+    c.env("XDG_CONFIG_HOME", tmp.join("config"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("HOME", &tmp)
+        .env("GLIDE_BACKEND", "x11")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("GLIDE_API_KEY");
+    (c, tmp)
+}
+
+#[test]
+fn do_offline_rejects_openai() {
+    let (mut c, tmp) = isolated("off-openai");
+    c.args([
+        "do",
+        "--offline",
+        "--provider",
+        "openai",
+        "--model",
+        "x",
+        "t",
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicate::str::contains("offline mode"))
+    .stderr(predicate::str::contains("provider = \"ollama\""));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn do_offline_rejects_remote_base_url() {
+    let (mut c, tmp) = isolated("off-remote");
+    c.args([
+        "do",
+        "--offline",
+        "--provider",
+        "ollama",
+        "--base-url",
+        "http://example.com:11434/v1",
+        "t",
+    ])
+    .assert()
+    .code(1)
+    .stderr(predicate::str::contains("not local"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn do_offline_preset_in_config_is_enforced() {
+    let (mut c, tmp) = isolated("off-preset");
+    let cfg = tmp.join("glide.toml");
+    std::fs::write(
+        &cfg,
+        "[model]\npreset = \"offline\"\nprovider = \"anthropic\"\n",
+    )
+    .unwrap();
+    c.args(["do", "t", "--config"])
+        .arg(&cfg)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("offline mode needs provider"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn do_help_lists_offline() {
+    glide()
+        .args(["do", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--offline"))
+        .stdout(predicate::str::contains("nothing leaves this machine"));
+}
+
+#[test]
+fn run_offline_rejects_cloud_provider() {
+    let (mut c, tmp) = isolated("run-off");
+    let skill = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/examples/new-text-note.yaml");
+    c.args(["--dry-run", "run"])
+        .arg(&skill)
+        .args([
+            "--param",
+            "title=x",
+            "--offline",
+            "--provider",
+            "openai",
+            "--model",
+            "x",
+        ])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("offline mode"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
