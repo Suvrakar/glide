@@ -34,6 +34,24 @@ pub fn effective_max_steps(dry_run: bool, custom: Option<u32>, configured: u32) 
     }
 }
 
+/// The number in the Task tab's "Limit steps" box until the user changes it.
+pub const DEFAULT_STEP_LIMIT: u32 = 15;
+
+/// What the step limit will be, in words, next to "Limit steps".
+pub fn steps_hint(dry_run: bool, custom: bool, configured: u32) -> String {
+    match (custom, dry_run) {
+        (true, _) => "steps at most".into(),
+        (false, true) => "Dry runs do 1 step".into(),
+        (false, false) => format!("Up to {} steps (Settings → Max steps)", configured.max(1)),
+    }
+}
+
+/// Shown under Go.
+pub const RISKY_HINT: &str = "Risky steps (Enter, delete, send, closing apps…) stop and ask you here with Allow / Deny. Safe steps run without asking.";
+
+/// Shown in the summary when the run finished without asking anything.
+pub const NO_APPROVAL_NOTE: &str = "No step needed your approval.";
+
 /// One step as the app shows it. All text is sanitized.
 #[derive(Debug, Clone)]
 pub struct StepView {
@@ -264,6 +282,8 @@ pub struct RunState {
     handle: Option<RunHandle>,
     hidden: bool,
     stop_reason: Option<String>,
+    /// Questions shown during this run.
+    questions: u32,
 }
 
 impl Default for RunState {
@@ -281,6 +301,7 @@ impl Default for RunState {
             handle: None,
             hidden: false,
             stop_reason: None,
+            questions: 0,
         }
     }
 }
@@ -303,6 +324,11 @@ impl RunState {
             ..RunState::default()
         };
         Ok(())
+    }
+
+    /// [`NO_APPROVAL_NOTE`] once a run has ended without any question.
+    pub fn approval_note(&self) -> Option<&'static str> {
+        (self.end.is_some() && self.questions == 0).then_some(NO_APPROVAL_NOTE)
     }
 
     /// The pending question and when it arrived.
@@ -402,6 +428,7 @@ impl RunState {
                     old.answer(false);
                 }
                 self.phase = Phase::Confirming;
+                self.questions += 1;
                 let mut cmds = Vec::new();
                 if std::mem::take(&mut self.hidden) {
                     cmds.push(WindowCmd::Restore);
@@ -844,6 +871,46 @@ mod tests {
         }
         assert!(stop_enabled(Phase::Running) && stop_enabled(Phase::Confirming));
         assert!(!stop_enabled(Phase::Stopping));
+    }
+
+    #[test]
+    fn step_limit_hint_is_explicit() {
+        assert_eq!(steps_hint(true, false, 30), "Dry runs do 1 step");
+        assert_eq!(
+            steps_hint(false, false, 30),
+            "Up to 30 steps (Settings → Max steps)"
+        );
+        assert_eq!(steps_hint(true, true, 30), "steps at most");
+        assert_eq!(steps_hint(false, true, 30), "steps at most");
+        assert_eq!(DEFAULT_STEP_LIMIT, 15);
+        assert!(RISKY_HINT.contains("Allow / Deny"));
+    }
+
+    #[test]
+    fn summary_says_when_nothing_needed_approval() {
+        let mut s = RunState::default();
+        assert_eq!(s.approval_note(), None, "no run yet");
+        let (h, tx) = handle(false);
+        s.begin(h).ok().unwrap();
+        tx.send(RunEvent::Step(step(1))).unwrap();
+        s.poll(None);
+        assert_eq!(s.approval_note(), None, "still running");
+        tx.send(RunEvent::Finished(RunEnd::Done("ok".into())))
+            .unwrap();
+        s.poll(None);
+        assert_eq!(s.approval_note(), Some(NO_APPROVAL_NOTE));
+        assert_eq!(NO_APPROVAL_NOTE, "No step needed your approval.");
+
+        let (h, tx) = handle(false);
+        s.begin(h).ok().unwrap();
+        let (req, _a) = ConfirmRequest::new("q".into());
+        tx.send(RunEvent::Confirm(req)).unwrap();
+        s.poll(None);
+        s.answer(false);
+        tx.send(RunEvent::Finished(RunEnd::Done("ok".into())))
+            .unwrap();
+        s.poll(None);
+        assert_eq!(s.approval_note(), None, "a step was asked about");
     }
 
     #[test]

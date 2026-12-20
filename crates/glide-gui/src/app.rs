@@ -3,8 +3,9 @@
 use crate::confirm::ConfirmPrompt;
 use crate::host::{Host, ProviderKind, Settings};
 use crate::run::{
-    controls_enabled, effective_max_steps, start_skill, start_task, stop_enabled, Notify, Phase,
-    RunState, SkillRequest, TaskRequest, WindowCmd, WorkerOptions,
+    controls_enabled, effective_max_steps, start_skill, start_task, steps_hint, stop_enabled,
+    Notify, Phase, RunState, SkillRequest, TaskRequest, WindowCmd, WorkerOptions,
+    DEFAULT_STEP_LIMIT, RISKY_HINT,
 };
 use crate::settings::{SettingsForm, MAX_STEPS_LIMIT};
 use crate::skills::{build_args, discover, initial_values, SkillEntry};
@@ -78,7 +79,7 @@ impl GlideApp {
             task: String::new(),
             dry_run: true,
             custom_steps: false,
-            max_steps: 5,
+            max_steps: DEFAULT_STEP_LIMIT,
             start_error: None,
             voice: VoiceState::default(),
             voice_setup,
@@ -281,6 +282,7 @@ impl GlideApp {
         {
             start(self);
         }
+        ui.weak(RISKY_HINT);
         if let Some(e) = &self.start_error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
@@ -333,19 +335,13 @@ impl GlideApp {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.dry_run, "Dry run (nothing is clicked or typed)");
             ui.separator();
-            ui.checkbox(&mut self.custom_steps, "Max steps");
-            ui.add_enabled(
-                self.custom_steps,
-                egui::DragValue::new(&mut self.max_steps).range(1..=MAX_STEPS_LIMIT),
-            );
-            if !self.custom_steps {
-                let n = self
-                    .settings
-                    .as_ref()
-                    .map(|s| effective_max_steps(self.dry_run, None, s.max_steps))
-                    .unwrap_or(1);
-                ui.weak(format!("({n})"));
+            ui.checkbox(&mut self.custom_steps, "Limit steps")
+                .on_hover_text("Stop after this many steps (tick to choose the number)");
+            if self.custom_steps {
+                ui.add(egui::DragValue::new(&mut self.max_steps).range(1..=MAX_STEPS_LIMIT));
             }
+            let configured = self.settings.as_ref().map_or(1, |s| s.max_steps);
+            ui.weak(steps_hint(self.dry_run, self.custom_steps, configured));
         });
         if self.dry_run {
             ui.weak("Dry run: screenshots are still sent to the model.");
@@ -369,6 +365,9 @@ impl GlideApp {
         }
         if let Some(end) = &self.run.end {
             ui.label(egui::RichText::new(end.message()).strong());
+        }
+        if let Some(note) = self.run.approval_note() {
+            ui.label(note);
         }
         let shot = self.run.latest_shot.clone();
         ui.columns(if shot.is_some() { 2 } else { 1 }, |cols| {
