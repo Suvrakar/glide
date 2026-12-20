@@ -50,7 +50,28 @@ every click is another model call. Glide aims to fix that:
 
 *The comparison reflects our understanding as of December 2026. Corrections are welcome via issues.*
 
-## Install (from source)
+## Install
+
+> [!NOTE]
+> Prebuilt binaries are published with tagged releases. **No release with binaries has been tagged yet**, so until the next tagged release the one-liners below will fail to download; use [from source](#from-source) for now.
+
+**Linux (x86_64) and macOS (Apple Silicon and Intel):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Suvrakar/glide/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Suvrakar/glide/main/install.ps1 | iex
+```
+
+The scripts download the archive for your platform from the latest GitHub release, check it against the release's `SHA256SUMS`, and install `glide` to `~/.local/bin` (`$GLIDE_INSTALL_DIR` to override) or `%LOCALAPPDATA%\glide\bin` on Windows (added to your user PATH). They never use sudo or admin rights. Add `--dry-run` to `install.sh` (`sh -s -- --dry-run` when piping) to see what it would download.
+
+The Linux binary is built on Ubuntu 24.04 and needs glibc 2.39+ plus the shared libraries `libxdo3 libpipewire-0.3-0t64 libgbm1 libwayland-client0 libxcb1` (Debian/Ubuntu package names). On other distributions, build from source.
+
+### From source
 
 Requires **Rust 1.94.1+**.
 
@@ -67,7 +88,7 @@ cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
 > [!NOTE]
 > **Linux:** X11, plus Wayland via the xdg-desktop-portal (implemented, verification pending; GNOME first). Set `GLIDE_BACKEND=x11` to force the X11 path, or `GLIDE_BACKEND=portal` to force the portal. See [Wayland](#wayland) for what you are approving.
 
-Prebuilt binaries and one-line installers are coming in v1.0.
+**Docs:** <https://suvrakar.github.io/glide/> (after first deploy). The sources are in [`docs/book`](docs/book).
 
 ### Wayland
 
@@ -188,7 +209,7 @@ Safety:
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |
 | v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |
-| v1.0 | 📦 Installers, docs site, community skill library | 🚧 |
+| v1.0 | 📦 Installers, docs site, community skill library | 🚧 release workflow, installers and docs site in place (no binaries until the next tagged release); skill library planned |
 
 ## Contributing
 
