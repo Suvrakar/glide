@@ -21,6 +21,10 @@ pub const MAX_TRANSCRIPT_CHARS: usize = 500;
 /// strips control/bidi/zero-width (glide_safety::strip_invisible), collapses whitespace,
 /// trims, caps at 500 chars. None if nothing is left.
 pub fn clean_transcript(raw: &str) -> Option<String> {
+    clean(raw, true)
+}
+
+fn clean(raw: &str, tags: bool) -> Option<String> {
     let no_escapes = strip_escape_sequences(raw);
     // Whitespace controls become spaces so words do not run together.
     let spaced: String = no_escapes
@@ -28,8 +32,8 @@ pub fn clean_transcript(raw: &str) -> Option<String> {
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
     let visible = glide_safety::strip_invisible(&spaced);
-    let speech = drop_tags(&visible);
-    let collapsed = speech.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = if tags { drop_tags(&visible) } else { visible };
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let capped: String = collapsed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
     let capped = capped.trim().to_string();
     if capped.chars().any(char::is_alphanumeric) {
@@ -37,6 +41,13 @@ pub fn clean_transcript(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Cleans text the user typed (an edited task): like [`clean_transcript`]
+/// (escapes, control/bidi/zero-width characters, whitespace, 500-char cap)
+/// but keeps `[…]`, `(…)` and `*…*`, which are the user's own words.
+pub fn clean_typed(raw: &str) -> Option<String> {
+    clean(raw, false)
 }
 
 /// Full offline pipeline used by the CLI: resample → transcribe → clean.
@@ -143,6 +154,16 @@ mod tests {
             clean_transcript("open\nthe\tfile").as_deref(),
             Some("open the file")
         );
+    }
+
+    #[test]
+    fn clean_typed_keeps_tags_but_strips_escapes() {
+        assert_eq!(
+            clean_typed("open\x1b[2J (the)  [draft]\u{202E}\n").as_deref(),
+            Some("open (the) [draft]")
+        );
+        assert_eq!(clean_typed(" \u{200B} "), None);
+        assert!(clean_typed(&"ab ".repeat(400)).unwrap().chars().count() <= MAX_TRANSCRIPT_CHARS);
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod models;
 pub mod record;
 pub mod review;
 pub mod source;
+#[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod transcribe;
 pub mod wav;
@@ -26,9 +27,12 @@ pub use models::{
 };
 pub use record::{record, RecordOptions, StopReason};
 pub use review::{review_transcript, Review};
-pub use source::{AudioSource, FakeAudioSource, Format};
+#[cfg(any(test, feature = "testkit"))]
+pub use source::FakeAudioSource;
+pub use source::{AudioSource, Format};
 pub use transcribe::{
-    clean_transcript, transcribe_audio, TranscribeOptions, Transcriber, MAX_TRANSCRIPT_CHARS,
+    clean_transcript, clean_typed, transcribe_audio, TranscribeOptions, Transcriber,
+    MAX_TRANSCRIPT_CHARS,
 };
 pub use wav::read_wav;
 

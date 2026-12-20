@@ -1,5 +1,8 @@
 //! Where audio comes from: the real microphone (feature `mic`) or a fake.
-use crate::{Audio, VoiceError};
+#[cfg(any(test, feature = "testkit"))]
+use crate::Audio;
+use crate::VoiceError;
+#[cfg(any(test, feature = "testkit"))]
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -19,6 +22,7 @@ pub trait AudioSource {
     fn stop(&mut self);
 }
 
+#[cfg(any(test, feature = "testkit"))]
 /// Scripted source for tests: yields its chunks, then ends (or stalls forever).
 pub struct FakeAudioSource {
     format: Format,
@@ -28,6 +32,7 @@ pub struct FakeAudioSource {
     pub stops: u32,
 }
 
+#[cfg(any(test, feature = "testkit"))]
 impl FakeAudioSource {
     /// Yields `chunks` in order, then reports the end of the source.
     pub fn new(format: Format, chunks: Vec<Vec<f32>>) -> Self {
@@ -66,6 +71,7 @@ impl FakeAudioSource {
     }
 }
 
+#[cfg(any(test, feature = "testkit"))]
 impl AudioSource for FakeAudioSource {
     fn start(&mut self) -> Result<Format, VoiceError> {
         Ok(self.format)

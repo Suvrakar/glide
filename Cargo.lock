@@ -1458,6 +1458,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "glide-safety",
+ "glide-voice",
  "hound",
  "reqwest",
  "sha2",

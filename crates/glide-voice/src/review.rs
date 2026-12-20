@@ -1,5 +1,5 @@
 //! Show the transcript and ask before anything runs.
-use crate::clean_transcript;
+use crate::transcribe::clean_typed;
 use std::io::Write;
 
 const MAX_EDITS: u32 = 3;
@@ -11,8 +11,8 @@ pub enum Review {
 }
 
 /// Shows `Heard: "<t>"` then `Run this task? [y]es / [e]dit / [N]o: `.
-/// y/yes (any case) → Run; e/edit → "New task: " + line, cleaned with clean_transcript,
-/// then shown again and asked again (at most 3 edits); anything else, empty, or None (EOF) → Cancelled.
+/// y/yes (any case) → Run; e/edit → "New task: " + line, cleaned with `clean_typed`
+/// (brackets kept: they are the user's words), then shown as `Task: "<t>"` and asked again (at most 3 edits); anything else, empty, or None (EOF) → Cancelled.
 pub fn review_transcript(
     transcript: &str,
     next_line: &mut dyn FnMut() -> Option<String>,
@@ -22,7 +22,8 @@ pub fn review_transcript(
     let mut edits = 0u32;
     loop {
         // Output errors are ignored: the answer, not the prompt, decides.
-        let _ = writeln!(out, "Heard: \"{task}\"");
+        let label = if edits == 0 { "Heard" } else { "Task" };
+        let _ = writeln!(out, "{label}: \"{task}\"");
         let _ = write!(out, "Run this task? [y]es / [e]dit / [N]o: ");
         let _ = out.flush();
         let Some(answer) = next_line() else {
@@ -39,7 +40,7 @@ pub fn review_transcript(
                 edits += 1;
                 let _ = write!(out, "New task: ");
                 let _ = out.flush();
-                match next_line().as_deref().and_then(clean_transcript) {
+                match next_line().as_deref().and_then(clean_typed) {
                     Some(t) => task = t,
                     None => return Review::Cancelled,
                 }
@@ -100,7 +101,8 @@ mod tests {
         let (r, out) = run("open firefux", &["e", "open firefox", "y"]);
         assert_eq!(r, ran("open firefox", true));
         assert!(out.contains("New task: "), "{out}");
-        assert!(out.contains("Heard: \"open firefox\""), "{out}");
+        assert!(out.contains("Task: \"open firefox\""), "{out}");
+        assert!(!out.contains("Heard: \"open firefox\""), "{out}");
     }
 
     #[test]
@@ -119,6 +121,12 @@ mod tests {
         assert_eq!(run("t", &lines).0, Review::Cancelled);
         let three = ["e", "a", "e", "b", "e", "c", "y"];
         assert_eq!(run("t", &three).0, ran("c", true));
+    }
+
+    #[test]
+    fn typed_edit_keeps_brackets_and_parens() {
+        let (r, _) = run("t", &["e", "open (the) file [draft] *now*", "y"]);
+        assert_eq!(r, ran("open (the) file [draft] *now*", true));
     }
 
     #[test]

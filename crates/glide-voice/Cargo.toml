@@ -14,6 +14,8 @@ default = []
 mic = ["dep:cpal"]
 # Local transcription via whisper.cpp (needs cmake and a C++ compiler to build).
 whisper = ["dep:whisper-rs"]
+# Test doubles (FakeAudioSource, MockTranscriber) for other crates' tests.
+testkit = []
 
 [dependencies]
 glide-safety.workspace = true
@@ -25,5 +27,7 @@ cpal = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Integration tests use the test doubles.
+glide-voice = { path = ".", features = ["testkit"] }
 tokio.workspace = true
 wiremock.workspace = true
