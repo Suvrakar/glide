@@ -1178,6 +1178,7 @@ name = "glide-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "glide-a11y",
  "glide-capture",
  "glide-core",
  "glide-input",
