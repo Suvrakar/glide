@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (v0.4: Skills)
+- Skills: a task saved as a single YAML file (`version: 1`, `params`, `steps`) with inline grayscale target crops, replayed with zero model calls.
+- `glide do "<task>" --save skill.yaml`: save a successful run as a skill (`--name`, `--force`; exit 3 if the task finished but the skill wasn't saved).
+- `glide record skill.yaml`: teach by doing the task yourself (X11, Windows, macOS; refused on Wayland). Ctrl+Alt+End finishes.
+- `glide run skill.yaml [--param k=v]...`: replay with template matching; a lost target is healed by the model (printed, never silent), or fails with `--no-heal`, or uses the recorded point with `--allow-fallback`. `--update` writes healed steps back after a successful run, keeping params. `--dry-run` prints the planned actions. Exit codes 0 / 1 / 130.
+- A click or scroll step with a point but no stored target is treated like a lost target (heal, fallback or fail), never clicked blindly.
+- Replay captures the screen only for steps that have a screen point; key, type and wait steps never capture.
+- MCP: new `run_skill { path, params }` tool. Paths are confined to the glide skills directory or the server's working directory; no healing; every step counts toward the action cap and uses the same dialogs, lockout and audit log.
+- Example skills in `skills/examples`, validated in CI.
+- Safety: skill files are untrusted; every replayed step goes through validation, policy, confirmation and the audit log. There is no way to skip confirmations.
+
 ## Unreleased (v0.2)
 - `glide do "<task>"`: AI agent loop with screenshot → decide → safety check → act.
 - Providers: Ollama (default, local), OpenAI-compatible (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Claude (official SDK, `claude-opus-5-5`), Gemini.

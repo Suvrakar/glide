@@ -334,7 +334,10 @@ impl Translator {
             InputEvent::ButtonPress(None) => return Translated::Nothing,
             InputEvent::ButtonPress(Some(button)) => match self.pointer() {
                 None => Unsupported("click before any mouse movement; move the mouse first"),
-                Some(_) if self.any_modifier() => Unsupported("modifier+click isn't supported yet"),
+                Some(_) if self.any_modifier() => Unsupported(
+                    "modifier+click isn't supported yet (if no modifier is held, one may be \
+                     stuck: press and release Shift, Ctrl, Alt and Super)",
+                ),
                 Some((x, y)) => RawEvent::Click {
                     x,
                     y,
@@ -405,7 +408,7 @@ impl Translator {
                 return mapped.map(KeyDown);
             }
             return Some(Unsupported(
-                "AltGr with a key that types no character isn't supported",
+                "AltGr with a key that types no character isn't supported; use left Alt for shortcuts",
             ));
         }
         if self.macos && self.alt && !ctrl && !self.meta() {
@@ -1458,7 +1461,7 @@ mod tests {
             ],
         );
         assert!(
-            matches!(out.last(), Some(RawEvent::Unsupported(_))),
+            matches!(out.last(), Some(RawEvent::Unsupported(m)) if m.contains("left Alt for shortcuts")),
             "{out:?}"
         );
     }
@@ -1564,7 +1567,8 @@ mod tests {
         t.translate(&press(PhysKey::ShiftLeft, None));
         assert!(matches!(
             t.translate(&left),
-            Translated::Event(RawEvent::Unsupported(m)) if m.contains("modifier+click")
+            Translated::Event(RawEvent::Unsupported(m))
+                if m.contains("modifier+click") && m.contains("stuck")
         ));
         assert_eq!(
             t.translate(&InputEvent::Wheel { dx: 0, dy: 3 }),

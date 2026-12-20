@@ -147,7 +147,7 @@ fn mcp_stdout_is_protocol_only_and_lists_tools() {
             tools = v["result"]["tools"].as_array().map(|a| a.len());
         }
     }
-    assert_eq!(tools, Some(7), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(tools, Some(8), "stdout:\n{stdout}\nstderr:\n{stderr}");
 }
 
 #[test]
@@ -169,4 +169,63 @@ fn do_help_documents_force_and_exit_code() {
         .stdout(predicate::str::contains("--force"))
         .stdout(predicate::str::contains("verbatim"))
         .stdout(predicate::str::contains("3"));
+}
+
+#[test]
+fn run_help_lists_param() {
+    glide()
+        .args(["run", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--param"))
+        .stdout(predicate::str::contains("--no-heal"))
+        .stdout(predicate::str::contains("--allow-fallback"))
+        .stdout(predicate::str::contains("--update"));
+}
+
+/// A portable example (key/type/wait only) needs no screen: the dry run
+/// opens no capture or input backend and prints the planned actions.
+#[test]
+fn dry_run_example_skill_prints_planned_actions() {
+    let tmp = std::env::temp_dir().join(format!("glide-run-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let skill = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/examples/new-text-note.yaml");
+    glide()
+        .args(["--dry-run", "run"])
+        .arg(&skill)
+        .args(["--param", "title=Groceries"])
+        .env("GLIDE_BACKEND", "x11")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", tmp.join("config"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("HOME", &tmp)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(r#""combo":["ctrl","n"]"#))
+        .stdout(predicate::str::contains(r#""text":"Groceries""#));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn run_rejects_unknown_param() {
+    let tmp = std::env::temp_dir().join(format!("glide-run-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let skill = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../skills/examples/new-text-note.yaml");
+    glide()
+        .args(["--dry-run", "run"])
+        .arg(&skill)
+        .args(["--param", "nope=1"])
+        .env("GLIDE_BACKEND", "x11")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", tmp.join("config"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("HOME", &tmp)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("nope"));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

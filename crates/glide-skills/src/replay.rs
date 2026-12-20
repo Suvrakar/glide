@@ -256,6 +256,66 @@ fn scaled_fallback(t: &StepTarget, shot_w: u32, shot_h: u32) -> Point {
     }
 }
 
+/// Whether replaying `a` needs a screenshot: it has a point target.
+pub fn needs_screen(a: &Action) -> bool {
+    !points(a).is_empty()
+}
+
+/// Where a step's target is on the current shot.
+enum Lookup {
+    /// The step has no point to locate.
+    NoPoint,
+    Found(Point),
+    /// Not found, ambiguous, or no template was recorded: `from` is the
+    /// recorded point, `fallback` the recorded point scaled to this shot.
+    Lost {
+        from: Point,
+        why: String,
+        fallback: Point,
+    },
+}
+
+fn lookup(step: &Step, gray: &Gray, shot: &Frame) -> Lookup {
+    let Some(from) = primary_point(&step.action) else {
+        return Lookup::NoPoint;
+    };
+    // A point step without a template (e.g. recorded while the screen was
+    // changing) is treated like a lost target, never clicked blindly.
+    let Some(target) = &step.target else {
+        return Lookup::Lost {
+            from,
+            why: "no target template was recorded for this step".into(),
+            fallback: from,
+        };
+    };
+    let why = match locate(gray, target) {
+        Located::Found { point, .. } => return Lookup::Found(point),
+        Located::Ambiguous { best, second } => {
+            format!("target is ambiguous (two matches, scores {best:.2} and {second:.2})")
+        }
+        Located::NotFound { best } => format!("target not found (best score {best:.2})"),
+    };
+    Lookup::Lost {
+        from,
+        why,
+        fallback: scaled_fallback(target, shot.width, shot.height),
+    }
+}
+
+/// Resolve one step against `shot` (shot space) with no model and no
+/// fallback: a lost or missing target is an error. Steps without a point
+/// pass through unchanged. Used where healing is off (the MCP `run_skill`).
+pub fn locate_step(step: &Step, shot: &Frame) -> Result<Action, String> {
+    if !needs_screen(&step.action) {
+        return Ok(step.action.clone());
+    }
+    match lookup(step, &Gray::from_rgba(shot), shot) {
+        Lookup::NoPoint => Ok(step.action.clone()),
+        Lookup::Found(p) => Ok(move_to(&step.action, p)),
+        Lookup::Lost { why, .. } => Err(format!("{why}; healing is off")),
+    }
+}
+
 fn risk_label(risk: &Risk) -> String {
     match risk {
         Risk::Safe => "safe".to_string(),
@@ -326,28 +386,28 @@ impl Replayer<'_> {
     }
 
     /// Point the step's action at its target on the current shot: locate the
-    /// template; if it is lost, heal with the model, fall back to the
-    /// recorded point, or fail.
+    /// template; if it is lost (or was never recorded), heal with the model,
+    /// fall back to the recorded point, or fail.
     async fn resolve(&self, n: usize, step: &Step, shot: &Frame) -> Result<Resolved, String> {
-        let as_is = Resolved {
-            action: step.action.clone(),
-            heal: None,
-        };
-        let (Some(from), Some(target)) = (primary_point(&step.action), &step.target) else {
-            return Ok(as_is);
-        };
         let gray = Gray::from_rgba(shot);
-        let why = match locate(&gray, target) {
-            Located::Found { point, .. } => {
+        let (from, why, fallback) = match lookup(step, &gray, shot) {
+            Lookup::NoPoint => {
+                return Ok(Resolved {
+                    action: step.action.clone(),
+                    heal: None,
+                })
+            }
+            Lookup::Found(point) => {
                 return Ok(Resolved {
                     action: move_to(&step.action, point),
                     heal: None,
                 })
             }
-            Located::Ambiguous { best, second } => {
-                format!("target is ambiguous (two matches, scores {best:.2} and {second:.2})")
-            }
-            Located::NotFound { best } => format!("target not found (best score {best:.2})"),
+            Lookup::Lost {
+                from,
+                why,
+                fallback,
+            } => (from, why, fallback),
         };
         if self.options.heal {
             return match self.model {
@@ -356,13 +416,12 @@ impl Replayer<'_> {
             };
         }
         if self.options.allow_fallback {
-            let p = scaled_fallback(target, shot.width, shot.height);
             eprintln!(
                 "glide: step {n}: {why}; using the recorded point ({}, {})",
-                p.x, p.y
+                fallback.x, fallback.y
             );
             return Ok(Resolved {
-                action: move_to(&step.action, p),
+                action: move_to(&step.action, fallback),
                 heal: None,
             });
         }
@@ -463,26 +522,31 @@ impl Replayer<'_> {
                 break;
             }
 
-            let screen = match self.capturer.capture_primary() {
-                Ok(s) => s,
-                Err(e) => {
-                    let err = ReplayError::Capture(e.to_string());
-                    self.fail(&mut report, n, step, err.to_string());
-                    return Err(err);
+            // Only steps with a point need the screen; key, type and wait
+            // steps never capture.
+            let (action, heal, map) = if needs_screen(&step.action) {
+                let screen = match self.capturer.capture_primary() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let err = ReplayError::Capture(e.to_string());
+                        self.fail(&mut report, n, step, err.to_string());
+                        return Err(err);
+                    }
+                };
+                let shot = screen.frame.downscale_to_max(self.options.max_side);
+                let map = match self.input.input_space() {
+                    Some((w, h)) => ShotMap::for_input_space(shot.width, shot.height, w, h),
+                    None => ShotMap::new(&screen, shot.width, shot.height),
+                };
+                match self.resolve(n, step, &shot).await {
+                    Ok(Resolved { action, heal }) => (action, heal, Some(map)),
+                    Err(why) => {
+                        self.fail(&mut report, n, step, why);
+                        break;
+                    }
                 }
-            };
-            let shot = screen.frame.downscale_to_max(self.options.max_side);
-            let map = match self.input.input_space() {
-                Some((w, h)) => ShotMap::for_input_space(shot.width, shot.height, w, h),
-                None => ShotMap::new(&screen, shot.width, shot.height),
-            };
-
-            let Resolved { action, heal } = match self.resolve(n, step, &shot).await {
-                Ok(r) => r,
-                Err(why) => {
-                    self.fail(&mut report, n, step, why);
-                    break;
-                }
+            } else {
+                (step.action.clone(), None, None)
             };
 
             if let Action::Done { .. } = &action {
@@ -572,8 +636,12 @@ impl Replayer<'_> {
                 self.sleep_cancellable(ms).await;
                 Ok(())
             } else {
+                let mapped = match &map {
+                    Some(m) => map_action(&action, m),
+                    None => action.clone(),
+                };
                 self.input
-                    .perform(&map_action(&action, &map))
+                    .perform(&mapped)
                     .map_err(|e| format!("input error: {e}"))
             };
 
@@ -1387,6 +1455,146 @@ mod tests {
         let report = run.result.unwrap();
         assert!(!report.succeeded());
         assert!(input.performed.is_empty());
+    }
+
+    /// Fails every capture and counts the calls.
+    struct NoScreen(std::sync::atomic::AtomicUsize);
+    impl Capturer for NoScreen {
+        fn capture_primary(&self) -> Result<glide_capture::Screen, glide_capture::CaptureError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(glide_capture::CaptureError::Backend("no screen".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn steps_without_points_never_capture() {
+        let s = skill(vec![
+            step(
+                "new document",
+                Action::Key {
+                    combo: vec![Key::Ctrl, Key::Char('n')],
+                },
+            ),
+            step("wait", Action::Wait { ms: 1 }),
+            step("type", Action::Type { text: "hi".into() }),
+            step(
+                "scroll here",
+                Action::Scroll {
+                    target: None,
+                    dx: 0,
+                    dy: 2,
+                },
+            ),
+        ]);
+        let capturer = NoScreen(Default::default());
+        let policy = Policy::default();
+        let mut confirmer = ScriptedConfirmer::new(vec![]);
+        let mut input = RecordingDriver::new();
+        let mut on_step = |_: usize, _: &Step, _: &StepOutcome| {};
+        let report = Replayer {
+            capturer: &capturer,
+            input: &mut input,
+            model: None,
+            policy: &policy,
+            confirmer: &mut confirmer,
+            audit: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            options: opts(),
+            on_step: &mut on_step,
+        }
+        .run(&s)
+        .await
+        .unwrap();
+        assert!(report.succeeded(), "{:?}", report.steps);
+        assert_eq!(capturer.0.load(Ordering::SeqCst), 0, "no capture needed");
+        assert_eq!(input.performed.len(), 3);
+    }
+
+    fn untargeted(a: Action) -> Skill {
+        skill(vec![step("press OK", a)])
+    }
+
+    fn scroll_at(x: i32, y: i32) -> Action {
+        Action::Scroll {
+            target: Some(Target::Point(Point { x, y })),
+            dx: 0,
+            dy: 3,
+        }
+    }
+
+    #[tokio::test]
+    async fn point_step_without_target_is_treated_as_lost() {
+        for a in [click_at(100, 50), scroll_at(100, 50)] {
+            // No model: fails, nothing performed.
+            let mut input = RecordingDriver::new();
+            let (run, _) = Setup::new(scene(640, 360, 1))
+                .run(&mut input, &untargeted(a.clone()))
+                .await;
+            let report = run.result.unwrap();
+            assert!(
+                matches!(&report.steps[0].2, StepOutcome::Failed(m) if m.contains("no target")),
+                "{:?}",
+                report.steps
+            );
+            assert!(input.performed.is_empty());
+
+            // --no-heal without --allow-fallback: fails without a model call.
+            let model = Scripted::new(&[]);
+            let mut input = RecordingDriver::new();
+            let mut setup = Setup::new(scene(640, 360, 1));
+            setup.model = Some(&model);
+            setup.options.heal = false;
+            let (run, _) = setup.run(&mut input, &untargeted(a.clone())).await;
+            assert!(!run.result.unwrap().succeeded());
+            assert!(input.performed.is_empty());
+            assert_eq!(model.calls(), 0);
+
+            // --allow-fallback: the recorded point is used.
+            let mut input = RecordingDriver::new();
+            let mut setup = Setup::new(scene(640, 360, 1));
+            setup.options.heal = false;
+            setup.options.allow_fallback = true;
+            let (run, _) = setup.run(&mut input, &untargeted(a.clone())).await;
+            assert!(run.result.unwrap().succeeded());
+            assert_eq!(input.performed, vec![a.clone()]);
+        }
+
+        // With a model: healed.
+        let model = Scripted::new(&[&healed_click(300, 200)]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(scene(640, 360, 1));
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &untargeted(click_at(100, 50))).await;
+        let report = run.result.unwrap();
+        assert_eq!(
+            outcomes(&report),
+            vec![StepOutcome::Healed {
+                from: [100, 50],
+                to: [300, 200]
+            }]
+        );
+        assert_eq!(input.performed, vec![click_at(300, 200)]);
+        assert!(report.healed_skill.unwrap().steps[0].target.is_some());
+    }
+
+    #[test]
+    fn locate_step_offline() {
+        let recorded = scene(640, 360, 7);
+        let p = Point { x: 222, y: 141 };
+        let found = click_step("open", &recorded, p);
+        let shot = to_frame(&shifted(&recorded, 10, 5, 99));
+        let a = locate_step(&found, &shot).unwrap();
+        assert!(near(&a, p.x + 10, p.y + 5, 2), "{a:?}");
+        // Lost target and missing target both fail: no healing, no fallback.
+        let e = locate_step(&found, &to_frame(&scene(640, 360, 1234))).unwrap_err();
+        assert!(e.contains("not found"), "{e}");
+        let e = locate_step(&step("x", click_at(1, 1)), &shot).unwrap_err();
+        assert!(e.contains("no target"), "{e}");
+        // Non-point steps pass through.
+        let t = step("t", Action::Type { text: "a".into() });
+        assert_eq!(locate_step(&t, &shot).unwrap(), t.action);
+        assert!(!needs_screen(&t.action));
+        assert!(needs_screen(&click_at(1, 1)));
     }
 
     fn templated_skill(recorded: &Gray) -> Skill {

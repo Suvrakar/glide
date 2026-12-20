@@ -33,7 +33,7 @@ Cargo workspace; each crate has one responsibility and a narrow public API.
 | `glide-agent` | Observe → plan → act → verify loop; prompt building; action parsing | above crates |
 | `glide-skills` | Record demonstrations, YAML skill format, deterministic replay, self-healing | `serde_yaml`, `rdev` (input hooks) |
 | `glide-safety` | Policy engine (allow/deny/confirm), app allowlist, local Confirm UI hook, audit log (JSONL), kill switch | — |
-| `glide-mcp` | stdio MCP server exposing tools: `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `wait` (planned: `a11y_tree`, `run_skill`, `do_task`) | `rmcp` |
+| `glide-mcp` | stdio MCP server exposing tools: `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `wait` `run_skill` (planned: `a11y_tree`, `do_task`) | `rmcp` |
 | `glide-voice` | Push-to-talk capture + local STT | `cpal`, `whisper-rs` |
 | `glide` (bin, crate `glide-agent`) | CLI (`clap`) and egui overlay app | `clap`, `eframe` |
 
@@ -67,8 +67,8 @@ pub enum Risk { Safe, Confirm, Deny }
 6. Loop until `Done`, max-steps reached, timeout, or kill switch.
 7. Every step is written to the audit log.
 
-**Skill replay (`glide run skill.yaml`):**
-1. For each step, resolve the target: a11y element match first, then stored-image template match, then stored coordinates.
+**Skill replay (`glide run skill.yaml`):** *(implemented in Phase 3 without a11y matching; real-hardware verification pending)*
+1. For each step, resolve the target: a11y element match first (Phase 4), then stored-image template match, then stored coordinates (only with `--allow-fallback`). A point step with no stored target counts as lost.
 2. If resolution fails, call the model with the step intent + current screen to heal the step; optionally write the healed step back (`--update`).
 3. Execute through the same `safety` → `input` path.
 
@@ -92,6 +92,7 @@ steps:
 - **Malicious or compromised model endpoint.** It sees every screenshot and controls every action. Mitigations: provider env keys (`OPENAI_API_KEY`, `GEMINI_API_KEY`) are only sent to their default hosts; model text is stripped of control, bidi and zero-width characters before it is shown in the terminal or confirm prompt; the same confirmation gate applies. Known gap: an endpoint you chose to trust can still drive any step that doesn't match the heuristic.
 - **Malicious or compromised MCP client** (`glide mcp`). The client chooses every action and writes the `intent` shown to the human; that intent is self-reported, and the risk heuristic reads it, so a client can describe a risky step innocently. Actions that don't match the heuristic run without a dialog, up to the action cap. Mitigations: risky actions need a desktop dialog that shows the exact action first (actions too long to show in full are denied) and the client's intent last, quoted; a per-session action cap (`--max-actions`) and dialog cap (50); after 3 consecutive declines/denials all further actions are refused until restart; calls cancelled before the worker starts them are skipped and queued calls never run after the client disconnects; every action is audited. Recommendation: connect only trusted clients and keep `--max-actions` low.
 - **Wayland portal restore token.** After the user approves screen capture + remote control once, the portal's restore token is saved to `<data dir>/glide/portal-restore-token` (`~/.local/share/glide/` on Linux). It grants remote control without a dialog to any same-user process that can read it and launch in the same app scope (for unsandboxed apps, effectively any process of that user). Mitigations: the file is 0600 and written atomically; capture-only commands (`glide shot`, dry runs) use a plain ScreenCast session that never reads, writes or creates a token; `[safety] remember_portal_permission = false` disables persistence and deletes the file; deleting the file revokes Glide's reuse (documented in the README); GNOME shows its screen-sharing indicator while a session is live. Known gaps: the desktop may keep its own record of the grant after the file is deleted, and same-user processes are not a security boundary on most desktops anyway.
+- **Malicious skill files** (`glide run`, MCP `run_skill`). A skill is untrusted input, treated like a model reply: each step is validated, classified by the policy (its intent is the "thought"), confirmed when risky and audited; there is no option to skip confirmations. Healed steps are also judged on the model's reply and are always printed. Over MCP, skill paths are confined to the skills directory or the working directory (canonicalized; `..` and symlink escapes refused), healing is off, and steps count toward the action cap. Known gap: as with MCP intents, a skill's intent text is self-reported, so a risky step can be described innocently.
 - **Secrets in the audit log.** Thoughts and typed text are logged verbatim and may contain passwords. Mitigation: the log is created owner-only (0600) on Unix. Known gaps: no redaction, and Windows uses the default ACL of the user's data directory.
 
 ## 5. Error Handling

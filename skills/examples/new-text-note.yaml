@@ -1,0 +1,14 @@
+# Open a new document in the focused editor and type a title.
+# Run: glide run skills/examples/new-text-note.yaml --param title="Shopping list"
+version: 1
+name: new-text-note
+description: Open a new note in the focused text editor and type a title
+params:
+  title: { description: "Note title", default: "Untitled" }
+steps:
+  - intent: "Create a new document"
+    action: { type: key, combo: "ctrl+n" }
+  - intent: "Wait for the new document"
+    action: { type: wait, ms: 500 }
+  - intent: "Type the title {{title}}"
+    action: { type: type, text: "{{title}}" }

@@ -8,6 +8,8 @@ use rmcp::handler::server::{tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -74,6 +76,16 @@ pub struct DragArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RunSkillArgs {
+    /// Path of a skill YAML file inside the glide skills directory
+    /// (<config dir>/glide/skills) or the server's working directory.
+    /// A relative path is looked up in those directories, in that order.
+    pub path: String,
+    /// Values for the skill's params, e.g. {"title": "Hello"}.
+    pub params: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct WaitArgs {
     /// Milliseconds to wait (at most 10000).
     pub ms: u64,
@@ -84,6 +96,8 @@ pub struct WaitArgs {
 pub struct GlideServer {
     worker: Arc<WorkerHandle>,
     default_max_side: u32,
+    /// Directories `run_skill` may read skills from.
+    skill_roots: Arc<Vec<PathBuf>>,
     tool_router: ToolRouter<GlideServer>,
 }
 
@@ -111,6 +125,7 @@ impl GlideServer {
         GlideServer {
             worker: Arc::new(worker),
             default_max_side: DEFAULT_MAX_SIDE,
+            skill_roots: Arc::new(Vec::new()),
             tool_router: Self::tool_router(),
         }
     }
@@ -118,6 +133,13 @@ impl GlideServer {
     /// Sets the screenshot size used when a client doesn't pass `max_side` (clamped to 256..=2048).
     pub fn with_default_max_side(mut self, max_side: u32) -> GlideServer {
         self.default_max_side = max_side.clamp(256, 2048);
+        self
+    }
+
+    /// Sets the directories `run_skill` may load skills from (in lookup
+    /// order). Without any, `run_skill` refuses every path.
+    pub fn with_skill_roots(mut self, roots: Vec<PathBuf>) -> GlideServer {
+        self.skill_roots = Arc::new(roots);
         self
     }
 
@@ -141,6 +163,52 @@ impl GlideServer {
             _ = ct.cancelled() => error(CANCELLED),
         }
     }
+}
+
+/// Resolves a `run_skill` path to a canonical skill file inside one of
+/// `roots`. `..` is refused outright; symlinks are resolved before the
+/// prefix check, so a link pointing outside the roots is refused too.
+pub fn confine_skill_path(path: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let p = Path::new(path);
+    if path.trim().is_empty() {
+        return Err("empty skill path".into());
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("skill path must not contain `..`".into());
+    }
+    if !matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")) {
+        return Err("a skill file must end in .yaml or .yml".into());
+    }
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    let outside = || {
+        format!(
+            "{path}: skills must be inside the glide skills directory or the server's working directory"
+        )
+    };
+    let candidates: Vec<PathBuf> = if p.is_absolute() {
+        vec![p.to_path_buf()]
+    } else {
+        roots.iter().map(|r| r.join(p)).collect()
+    };
+    for c in candidates {
+        let Ok(real) = std::fs::canonicalize(&c) else {
+            continue;
+        };
+        if !roots.iter().any(|r| real.starts_with(r)) {
+            return Err(outside());
+        }
+        if !real.is_file() {
+            return Err(format!("{path}: not a file"));
+        }
+        return Ok(real);
+    }
+    if p.is_absolute() && !roots.iter().any(|r| p.starts_with(r)) {
+        return Err(outside());
+    }
+    Err(format!("{path}: no such skill file"))
 }
 
 #[tool_router]
@@ -280,6 +348,48 @@ the human in confirmation dialogs. Risky actions may be denied by the human."
             to: point(a.to_x, a.to_y),
         };
         self.act(a.intent, action, ct).await
+    }
+
+    #[tool(
+        name = "run_skill",
+        description = "Replay a saved Glide skill (a YAML file of recorded steps) with optional \
+params. The file must be in the glide skills directory or the server's working directory. \
+Each step counts as one action, risky steps ask the human, and a step whose screen target \
+is not found fails (no re-targeting). Returns a per-step text report; take a screenshot \
+afterwards before clicking."
+    )]
+    pub async fn run_skill(
+        &self,
+        Parameters(a): Parameters<RunSkillArgs>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let shown = glide_safety::sanitize(&a.path, 300);
+        let path = match confine_skill_path(&a.path, &self.skill_roots) {
+            Ok(p) => p,
+            Err(e) => return error(format!("run_skill: {}", glide_safety::sanitize(&e, 500))),
+        };
+        let skill = glide_skills::load(&path).and_then(|t| t.bind(&a.params.unwrap_or_default()));
+        let skill = match skill {
+            Ok(s) => s,
+            Err(e) => {
+                return error(format!(
+                    "run_skill {shown}: {}",
+                    glide_safety::sanitize(&e.to_string(), 500)
+                ))
+            }
+        };
+        let rx = match self.worker.submit_run_skill(skill) {
+            Ok(rx) => rx,
+            Err(e) => return error(e),
+        };
+        tokio::select! {
+            r = rx => match r {
+                Ok(Ok(report)) => CallToolResult::success(vec![ContentBlock::text(report)]),
+                Ok(Err(report)) => error(report),
+                Err(_) => error(GONE),
+            },
+            _ = ct.cancelled() => error(CANCELLED),
+        }
     }
 
     #[tool(
@@ -493,6 +603,120 @@ mod tests {
         assert!(rec.lock().unwrap().is_empty(), "input was performed");
     }
 
+    const SKILL: &str = r#"version: 1
+name: hello
+params:
+  who: { description: "Name", default: "world" }
+steps:
+  - intent: "Type a greeting"
+    action: { type: type, text: "hello {{who}}" }
+"#;
+
+    /// A fresh temp dir with `roots/` (allowed) and `outside/` (not).
+    fn dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "glide-mcp-skill-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        (base, root, outside)
+    }
+
+    #[test]
+    fn confine_accepts_files_inside_the_roots() {
+        let (base, root, _) = dirs("ok");
+        std::fs::write(root.join("sub/a.yaml"), SKILL).unwrap();
+        let roots = vec![root.clone()];
+        let want = std::fs::canonicalize(root.join("sub/a.yaml")).unwrap();
+        assert_eq!(confine_skill_path("sub/a.yaml", &roots).unwrap(), want);
+        let abs = root.join("sub/a.yaml");
+        assert_eq!(
+            confine_skill_path(abs.to_str().unwrap(), &roots).unwrap(),
+            want
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn confine_rejects_paths_outside_the_roots() {
+        let (base, root, outside) = dirs("bad");
+        std::fs::write(outside.join("evil.yaml"), SKILL).unwrap();
+        std::fs::write(root.join("notes.txt"), "x").unwrap();
+        let roots = vec![root.clone()];
+        let abs = outside.join("evil.yaml");
+        let e = confine_skill_path(abs.to_str().unwrap(), &roots).unwrap_err();
+        assert!(e.contains("must be inside"), "{e}");
+        let e = confine_skill_path("../outside/evil.yaml", &roots).unwrap_err();
+        assert!(e.contains(".."), "{e}");
+        let e = confine_skill_path("sub/../../outside/evil.yaml", &roots).unwrap_err();
+        assert!(e.contains(".."), "{e}");
+        let e = confine_skill_path("notes.txt", &roots).unwrap_err();
+        assert!(e.contains(".yaml"), "{e}");
+        let e = confine_skill_path("missing.yaml", &roots).unwrap_err();
+        assert!(e.contains("no such"), "{e}");
+        // No roots: everything is refused.
+        let inside = root.join("x.yaml");
+        std::fs::write(&inside, SKILL).unwrap();
+        assert!(confine_skill_path(inside.to_str().unwrap(), &[]).is_err());
+        #[cfg(unix)]
+        {
+            // A symlink inside the root pointing outside is refused.
+            std::os::unix::fs::symlink(&abs, root.join("link.yaml")).unwrap();
+            let e = confine_skill_path("link.yaml", &roots).unwrap_err();
+            assert!(e.contains("must be inside"), "{e}");
+            std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+            let e = confine_skill_path("out/evil.yaml", &roots).unwrap_err();
+            assert!(e.contains("must be inside"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_skill_tool_rejects_outside_path_and_runs_inside_one() {
+        let (base, root, outside) = dirs("tool");
+        std::fs::write(outside.join("evil.yaml"), SKILL).unwrap();
+        std::fs::write(root.join("hello.yaml"), SKILL).unwrap();
+        let (h, rec, _) = setup(vec![], 10);
+        let s = GlideServer::new(h).with_skill_roots(vec![root.clone()]);
+        let call = |path: String, params: Option<BTreeMap<String, String>>| {
+            s.run_skill(
+                Parameters(RunSkillArgs { path, params }),
+                CancellationToken::new(),
+            )
+        };
+        let r = call(outside.join("evil.yaml").display().to_string(), None).await;
+        assert_eq!(r.is_error, Some(true));
+        assert!(texts(&r).contains("must be inside"), "{}", texts(&r));
+        assert!(rec.lock().unwrap().is_empty());
+
+        let mut params = BTreeMap::new();
+        params.insert("who".to_string(), "Ada".to_string());
+        let r = call("hello.yaml".into(), Some(params)).await;
+        assert_ne!(r.is_error, Some(true), "{}", texts(&r));
+        assert!(
+            texts(&r).contains("[1] Type a greeting -> ok"),
+            "{}",
+            texts(&r)
+        );
+        assert_eq!(
+            rec.lock().unwrap().as_slice(),
+            &[Action::Type {
+                text: "hello Ada".into()
+            }]
+        );
+
+        let mut params = BTreeMap::new();
+        params.insert("nope".to_string(), "x".to_string());
+        let r = call("hello.yaml".into(), Some(params)).await;
+        assert_eq!(r.is_error, Some(true));
+        assert!(texts(&r).contains("nope"), "{}", texts(&r));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn server_info_has_instructions_and_tools() {
         let (h, _, _) = setup(vec![], 10);
@@ -516,6 +740,7 @@ mod tests {
             "scroll",
             "drag",
             "wait",
+            "run_skill",
         ] {
             assert!(names.iter().any(|x| x == n), "missing tool {n}: {names:?}");
         }

@@ -1,0 +1,12 @@
+# Copy everything in the focused text field or document to the clipboard.
+# Run: glide run skills/examples/copy-all-text.yaml
+version: 1
+name: copy-all-text
+description: Select all text in the focused field or document and copy it
+steps:
+  - intent: "Select all text"
+    action: { type: key, combo: "ctrl+a" }
+  - intent: "Copy the selection to the clipboard"
+    action: { type: key, combo: "ctrl+c" }
+  - intent: "Collapse the selection"
+    action: { type: key, combo: "right" }

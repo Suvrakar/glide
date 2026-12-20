@@ -3,6 +3,7 @@ use glide_core::{Action, Target, MAX_WAIT_MS};
 use glide_engine::{map_action, ShotMap};
 use glide_input::InputDriver;
 use glide_safety::{sanitize, strip_invisible, AuditEntry, AuditLog, Confirmer, Policy, Risk};
+use glide_skills::{locate_step, needs_screen, Skill};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -21,6 +22,11 @@ pub enum Job {
     Act {
         intent: String,
         action: Action,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// Replay a bound skill, step by step, through the same checks as `Act`.
+    RunSkill {
+        skill: Box<Skill>,
         reply: oneshot::Sender<Result<String, String>>,
     },
 }
@@ -55,6 +61,10 @@ const BUSY: &str = "busy: too many pending desktop requests; wait for earlier ca
 const LOCKED: &str = "too many declined actions; restart glide mcp to continue";
 const TOO_LONG: &str = "denied: action too long to confirm safely; split it into smaller steps";
 pub(crate) const CANCELLED: &str = "cancelled by client";
+/// Shot size skill targets are matched in (the size they are recorded at).
+const SKILL_MAX_SIDE: u32 = 1280;
+/// Pause between skill steps.
+const SKILL_STEP_DELAY_MS: u64 = 300;
 
 impl WorkerHandle {
     /// Spawns the worker thread; `make` runs on that thread.
@@ -92,6 +102,15 @@ impl WorkerHandle {
                         ) => {
                             let r = w.act(&intent, action, &|| reply.is_closed());
                             let _ = reply.send(r);
+                        }
+                        (Ok(w), Job::RunSkill { skill, reply }) => {
+                            if !reply.is_closed() {
+                                let r = w.run_skill(&skill, &|| reply.is_closed());
+                                let _ = reply.send(r);
+                            }
+                        }
+                        (Err(e), Job::RunSkill { reply, .. }) => {
+                            let _ = reply.send(Err(e.clone()));
                         }
                         (Err(e), Job::Screenshot { reply, .. }) => {
                             let _ = reply.send(Err(e.clone()));
@@ -138,6 +157,20 @@ impl WorkerHandle {
         Ok(rx)
     }
 
+    /// Queues a skill run (params already bound). Dropping the receiver
+    /// stops the run before its next dialog or input.
+    pub fn submit_run_skill(
+        &self,
+        skill: Skill,
+    ) -> Result<oneshot::Receiver<Result<String, String>>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.submit(Job::RunSkill {
+            skill: Box::new(skill),
+            reply,
+        })?;
+        Ok(rx)
+    }
+
     pub async fn screenshot(&self, max_side: u32) -> Result<Shot, String> {
         self.submit_screenshot(max_side)?
             .await
@@ -154,6 +187,13 @@ impl WorkerHandle {
     #[cfg(test)]
     pub(crate) fn screenshot_blocking(&self, max_side: u32) -> Result<Shot, String> {
         self.submit_screenshot(max_side)?
+            .blocking_recv()
+            .map_err(|_| GONE.to_string())?
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_skill_blocking(&self, skill: Skill) -> Result<String, String> {
+        self.submit_run_skill(skill)?
             .blocking_recv()
             .map_err(|_| GONE.to_string())?
     }
@@ -190,6 +230,23 @@ fn has_point(action: &Action) -> bool {
 
 impl Worker {
     fn screenshot(&mut self, max_side: u32) -> Result<Shot, String> {
+        let shot = self.capture(max_side)?;
+        let png = match shot.to_png() {
+            Ok(png) => png,
+            Err(e) => {
+                self.map = None;
+                return Err(e.to_string());
+            }
+        };
+        Ok(Shot {
+            png,
+            width: shot.width,
+            height: shot.height,
+        })
+    }
+
+    /// Captures the screen downscaled to `max_side` and sets the map for it.
+    fn capture(&mut self, max_side: u32) -> Result<glide_capture::Frame, String> {
         // A failed capture must not leave a stale map behind.
         self.map = None;
         let screen = self
@@ -202,13 +259,77 @@ impl Worker {
             Some((w, h)) => ShotMap::for_input_space(shot.width, shot.height, w, h),
             None => ShotMap::new(&screen, shot.width, shot.height),
         };
-        let png = shot.to_png().map_err(|e| e.to_string())?;
         self.map = Some(map);
-        Ok(Shot {
-            png,
-            width: shot.width,
-            height: shot.height,
-        })
+        Ok(shot)
+    }
+
+    /// Replays a bound skill. Every step goes through [`Worker::act`], so the
+    /// action cap, decline lockout, dialog cap and cancellation all apply.
+    /// No healing: a lost target fails the step. Returns the step report
+    /// (as the error when a step failed).
+    fn run_skill(&mut self, skill: &Skill, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+        let mut lines = vec![format!(
+            "skill {}: {} steps",
+            sanitize(&skill.name, 100),
+            skill.steps.len()
+        )];
+        if let Err(e) = skill.validate_bound() {
+            lines.push(format!("invalid skill: {}", sanitize(&e.to_string(), 300)));
+            return Err(lines.join("\n"));
+        }
+        let last = skill.steps.len();
+        let mut failed = false;
+        for (i, step) in skill.steps.iter().enumerate() {
+            let n = i + 1;
+            let intent = format!("skill step: {}", step.intent);
+            let shown = sanitize(&step.intent, 150);
+            if cancelled() {
+                lines.push(format!("[{n}] {shown} -> {CANCELLED}"));
+                failed = true;
+                break;
+            }
+            let action = if needs_screen(&step.action) {
+                match self
+                    .capture(SKILL_MAX_SIDE)
+                    .and_then(|shot| locate_step(step, &shot))
+                {
+                    Ok(a) => a,
+                    Err(why) => {
+                        self.audit(&intent, &step.action, "", "failed", &why);
+                        lines.push(format!("[{n}] {shown} -> FAILED: {}", sanitize(&why, 300)));
+                        failed = true;
+                        break;
+                    }
+                }
+            } else {
+                step.action.clone()
+            };
+            let done = matches!(action, Action::Done { .. });
+            match self.act(&intent, action, cancelled) {
+                Ok(_) => lines.push(format!("[{n}] {shown} -> ok")),
+                Err(e) => {
+                    lines.push(format!("[{n}] {shown} -> FAILED: {}", sanitize(&e, 300)));
+                    failed = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+            if n < last {
+                std::thread::sleep(Duration::from_millis(SKILL_STEP_DELAY_MS));
+            }
+        }
+        // The client never saw the skill's screenshots: its next point
+        // action needs a fresh screenshot.
+        self.map = None;
+        if failed {
+            lines.push("skill failed".into());
+            Err(lines.join("\n"))
+        } else {
+            lines.push("skill finished".into());
+            Ok(lines.join("\n"))
+        }
     }
 
     fn audit(&mut self, intent: &str, action: &Action, risk: &str, decision: &str, result: &str) {
@@ -632,6 +753,138 @@ mod tests {
             .act_blocking("click the box".into(), click(1, 1))
             .unwrap_err();
         assert_eq!(e, "call screenshot first");
+        assert!(rec.lock().unwrap().is_empty());
+    }
+
+    fn skill_of(steps: Vec<glide_skills::Step>) -> Skill {
+        Skill {
+            name: "t".into(),
+            description: String::new(),
+            params: Default::default(),
+            steps,
+            version: 1,
+        }
+    }
+
+    fn step(intent: &str, action: Action) -> glide_skills::Step {
+        glide_skills::Step {
+            intent: intent.into(),
+            action,
+            target: None,
+        }
+    }
+
+    fn typed(t: &str) -> Action {
+        Action::Type { text: t.into() }
+    }
+
+    /// A 1280x720 frame with a unique pseudo-random texture.
+    fn textured() -> glide_capture::Frame {
+        let (w, h) = (1280u32, 720u32);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = (x >> 24) as u8;
+            px.extend_from_slice(&[v, v, v, 255]);
+        }
+        glide_capture::Frame::new(w, h, px).unwrap()
+    }
+
+    #[test]
+    fn run_skill_runs_steps_without_a_screenshot() {
+        let (h, rec, conf) = setup(vec![], 10);
+        let s = skill_of(vec![
+            step(
+                "new document",
+                Action::Key {
+                    combo: vec![Key::Ctrl, Key::Char('n')],
+                },
+            ),
+            step("wait", Action::Wait { ms: 0 }),
+            step("type the title", typed("hi")),
+        ]);
+        let report = h.run_skill_blocking(s).unwrap();
+        assert!(report.contains("[3] type the title -> ok"), "{report}");
+        assert!(report.ends_with("skill finished"), "{report}");
+        assert_eq!(rec.lock().unwrap().len(), 2, "wait performs no input");
+        assert!(conf.lock().unwrap().asked.is_empty());
+    }
+
+    #[test]
+    fn run_skill_steps_count_toward_the_action_cap() {
+        let (h, rec, _) = setup(vec![], 2);
+        let s = skill_of(vec![
+            step("a", typed("a")),
+            step("b", typed("b")),
+            step("c", typed("c")),
+        ]);
+        let e = h.run_skill_blocking(s).unwrap_err();
+        assert!(e.contains("[3] c -> FAILED: action limit reached"), "{e}");
+        assert_eq!(rec.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn run_skill_declined_step_stops_and_counts_toward_lockout() {
+        let (h, rec, conf) = setup(vec![false, false, false], 10);
+        let risky = || skill_of(vec![step("send it", typed("x")), step("b", typed("b"))]);
+        for _ in 0..3 {
+            let e = h.run_skill_blocking(risky()).unwrap_err();
+            assert!(e.contains("declined by user"), "{e}");
+        }
+        assert_eq!(conf.lock().unwrap().asked.len(), 3);
+        let q = conf.lock().unwrap().asked[0].clone();
+        assert!(q.contains("skill step: send it"), "{q}");
+        let e = h
+            .run_skill_blocking(skill_of(vec![step("b", typed("b"))]))
+            .unwrap_err();
+        assert!(e.contains(LOCKED), "{e}");
+        assert!(rec.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn run_skill_locates_targets_and_never_heals() {
+        let frame = textured();
+        let gray = glide_skills::Gray::from_rgba(&frame);
+        let p = glide_core::Point { x: 400, y: 300 };
+        let found = glide_skills::Step {
+            intent: "open the menu".into(),
+            action: click(p.x, p.y),
+            target: Some(glide_skills::make_target(&gray, p).unwrap()),
+        };
+        let (h, rec, _) = setup_with(vec![], 10, move || {
+            Box::new(FakeCapturer::from_frame(frame))
+        });
+        let report = h.run_skill_blocking(skill_of(vec![found])).unwrap();
+        assert!(report.contains("-> ok"), "{report}");
+        assert_eq!(rec.lock().unwrap().as_slice(), &[click(400, 300)]);
+        // The skill's shots don't count as the client's screenshot.
+        let e = h.act_blocking("click".into(), click(1, 1)).unwrap_err();
+        assert_eq!(e, "call screenshot first");
+
+        // A point step without a template fails: no healing, no fallback.
+        let e = h
+            .run_skill_blocking(skill_of(vec![step("press OK", click(5, 5))]))
+            .unwrap_err();
+        assert!(e.contains("no target"), "{e}");
+        assert_eq!(rec.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn run_skill_cancelled_before_start_does_nothing() {
+        let ((h, rec, conf), release) = gated();
+        let first = h.submit_screenshot(1280).unwrap();
+        let rx = h
+            .submit_run_skill(skill_of(vec![step("send", typed("x"))]))
+            .unwrap();
+        drop(rx);
+        release.send(()).unwrap();
+        first.blocking_recv().unwrap().unwrap();
+        release.send(()).unwrap();
+        h.screenshot_blocking(1280).unwrap();
+        assert!(conf.lock().unwrap().asked.is_empty());
         assert!(rec.lock().unwrap().is_empty());
     }
 

@@ -18,4 +18,6 @@ pub use format::{
 pub use locate::{decode_template, encode_template, locate, make_target, Gray, Located};
 pub use prescan::{MAX_FLOW_DEPTH, MAX_INDENT, MAX_LINE_INDICATORS, MAX_YAML_BYTES};
 pub use record::{skill_from_events, RawEvent, Recorded, Shot};
-pub use replay::{ReplayError, ReplayOptions, ReplayReport, Replayer, StepOutcome};
+pub use replay::{
+    locate_step, needs_screen, ReplayError, ReplayOptions, ReplayReport, Replayer, StepOutcome,
+};
