@@ -17,6 +17,7 @@ async fn main() -> Result<()> {
         base_url,
         max_steps,
         config,
+        no_a11y,
     } = &cli.command
     {
         let code = match run_do(
@@ -27,6 +28,7 @@ async fn main() -> Result<()> {
             base_url.clone(),
             *max_steps,
             config.as_deref(),
+            *no_a11y,
         )
         .await
         {
@@ -45,9 +47,10 @@ async fn main() -> Result<()> {
     if let Command::Mcp {
         max_actions,
         max_side,
+        no_a11y,
     } = &cli.command
     {
-        if let Err(e) = run_mcp(cli.dry_run, *max_actions, *max_side).await {
+        if let Err(e) = run_mcp(cli.dry_run, *max_actions, *max_side, *no_a11y).await {
             eprintln!(
                 "glide: error: {}",
                 glide_safety::sanitize(&format!("{e:#}"), 2000)
@@ -106,7 +109,12 @@ async fn main() -> Result<()> {
 }
 
 /// Runs the MCP stdio server. stdout carries protocol frames only; logs go to stderr.
-async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Result<()> {
+async fn run_mcp(
+    dry_run: bool,
+    max_actions: u32,
+    max_side: Option<u32>,
+    no_a11y: bool,
+) -> Result<()> {
     use glide_mcp::{serve_stdio, Desktop, GlideServer, WorkerConfig, WorkerHandle};
     use glide_safety::{AuditLog, DialogConfirmer, Policy};
 
@@ -149,10 +157,17 @@ async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Resu
             policy,
             confirmer: Box::new(DialogConfirmer),
             audit,
+            a11y: open_a11y(no_a11y),
         })
     };
-    let worker = WorkerHandle::spawn(WorkerConfig { max_actions }, make)
-        .context("starting desktop worker")?;
+    let worker = WorkerHandle::spawn(
+        WorkerConfig {
+            max_actions,
+            wayland_session: is_wayland_session(),
+        },
+        make,
+    )
+    .context("starting desktop worker")?;
     eprintln!("glide: MCP server on stdio (max {max_actions} actions)");
     let mut server = GlideServer::new(worker);
     if let Some(n) = max_side {
@@ -161,6 +176,7 @@ async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Resu
     serve_stdio(server).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_do(
     dry_run: bool,
     task: &str,
@@ -169,6 +185,7 @@ async fn run_do(
     base_url: Option<String>,
     max_steps: Option<u32>,
     config_path: Option<&std::path::Path>,
+    no_a11y: bool,
 ) -> Result<i32> {
     use glide_capture::Capturer;
     use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
@@ -249,6 +266,7 @@ async fn run_do(
         let (c, i) = backend::open_backend(kind, cfg.safety.remember_portal_permission)?;
         (c, Some(i))
     };
+    let a11y = open_a11y(no_a11y);
     let mut dry_input = RecordingDriver::new();
     let input: &mut dyn InputDriver = match real_input.as_mut() {
         Some(i) => i.as_mut(),
@@ -266,9 +284,11 @@ async fn run_do(
         cancel,
         options: AgentOptions {
             max_steps: effective_max_steps(dry_run, max_steps, cfg.safety.max_steps),
+            wayland_session: is_wayland_session(),
             ..AgentOptions::default()
         },
         on_step: &mut on_step,
+        a11y: a11y.as_deref(),
     };
     Ok(match agent.run(task).await? {
         Outcome::Done(summary) => {
@@ -284,6 +304,33 @@ async fn run_do(
             130
         }
     })
+}
+
+/// Whether this is a Wayland session (accessibility positions untrusted).
+fn is_wayland_session() -> bool {
+    glide_engine::wayland_session(
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+    )
+}
+
+/// The platform's accessibility provider unless disabled, with a stderr note.
+fn open_a11y(disabled: bool) -> Option<Box<dyn glide_a11y::A11yProvider>> {
+    let provider = if disabled {
+        None
+    } else {
+        glide_a11y::platform_provider()
+    };
+    eprintln!("{}", a11y_status(disabled, provider.is_some()));
+    provider
+}
+
+fn a11y_status(disabled: bool, available: bool) -> &'static str {
+    match (disabled, available) {
+        (true, _) => "glide: accessibility tree: off (--no-a11y)",
+        (false, true) => "glide: accessibility tree: on (falls back to screenshots if unavailable)",
+        (false, false) => "glide: accessibility tree: off (not supported on this platform yet)",
+    }
 }
 
 /// Step limit for `glide do`: an explicit --max-steps wins; a dry run defaults to 1.
@@ -316,6 +363,24 @@ mod tests {
     use glide_engine::StepRecord;
 
     #[test]
+    fn a11y_status_lines() {
+        assert!(a11y_status(true, true).ends_with("off (--no-a11y)"));
+        assert!(a11y_status(false, true).contains(": on"));
+        assert!(a11y_status(false, false).contains("not supported"));
+    }
+
+    #[test]
+    fn no_a11y_flag_parses() {
+        use clap::Parser;
+        let c = Cli::try_parse_from(["glide", "do", "x", "--no-a11y"]).unwrap();
+        assert!(matches!(c.command, Command::Do { no_a11y: true, .. }));
+        let c = Cli::try_parse_from(["glide", "mcp"]).unwrap();
+        assert!(matches!(c.command, Command::Mcp { no_a11y: false, .. }));
+        let c = Cli::try_parse_from(["glide", "mcp", "--no-a11y"]).unwrap();
+        assert!(matches!(c.command, Command::Mcp { no_a11y: true, .. }));
+    }
+
+    #[test]
     fn dry_run_defaults_to_one_step() {
         assert_eq!(effective_max_steps(true, None, 30), 1);
         assert_eq!(effective_max_steps(true, Some(5), 30), 5);
@@ -333,6 +398,8 @@ mod tests {
             },
             decision: "allowed".into(),
             result: "ok".into(),
+            resolved: None,
+            targets: vec![],
         };
         let line = step_line(&r);
         assert!(!line.contains('\x1b'), "{line:?}");
@@ -348,6 +415,8 @@ mod tests {
             action: Action::Wait { ms: 1 },
             decision: "allowed".into(),
             result: "ok".into(),
+            resolved: None,
+            targets: vec![],
         };
         assert!(!step_line(&r).contains(&"x".repeat(301)));
     }

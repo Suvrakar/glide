@@ -63,6 +63,25 @@ impl ShotMap {
     }
 }
 
+impl ShotMap {
+    /// Inverse of [`ShotMap::to_screen`]: a screen/input point to screenshot
+    /// pixels, or `None` if it falls outside the screenshot.
+    pub fn from_screen(&self, p: Point) -> Option<Point> {
+        let scale = self.input_scale as f64;
+        let phys_x = (p.x as f64 - self.origin_x as f64) * scale;
+        let phys_y = (p.y as f64 - self.origin_y as f64) * scale;
+        let sx = phys_x * self.shot_w as f64 / self.phys_w.max(1) as f64;
+        let sy = phys_y * self.shot_h as f64 / self.phys_h.max(1) as f64;
+        if sx < 0.0 || sy < 0.0 || sx >= self.shot_w as f64 || sy >= self.shot_h as f64 {
+            return None;
+        }
+        Some(Point {
+            x: (sx.round() as i32).min(self.shot_w as i32 - 1),
+            y: (sy.round() as i32).min(self.shot_h as i32 - 1),
+        })
+    }
+}
+
 pub fn map_action(action: &Action, map: &ShotMap) -> Action {
     let t = |target: &Target| match target {
         Target::Point(p) => Target::Point(map.to_screen(*p)),
@@ -196,6 +215,36 @@ mod tests {
         assert_eq!(
             m.to_screen(Point { x: 5000, y: -3 }),
             Point { x: 1919, y: 0 }
+        );
+    }
+
+    #[test]
+    fn from_screen_inverts_to_screen() {
+        let m = map((1280, 800), (2560, 1600), (-1440, 0), 2.0);
+        let shot = Point { x: 640, y: 400 };
+        assert_eq!(m.from_screen(m.to_screen(shot)), Some(shot));
+        let m = map((1280, 720), (2560, 1440), (100, 50), 1.0);
+        assert_eq!(
+            m.from_screen(Point {
+                x: 100 + 1280,
+                y: 50 + 720
+            }),
+            Some(Point { x: 640, y: 360 })
+        );
+        assert_eq!(m.from_screen(Point { x: 99, y: 60 }), None);
+        assert_eq!(
+            m.from_screen(Point {
+                x: 100 + 2560,
+                y: 60
+            }),
+            None
+        );
+        assert_eq!(
+            m.from_screen(Point {
+                x: 100 + 2559,
+                y: 50 + 1439
+            }),
+            Some(Point { x: 1279, y: 719 })
         );
     }
 
