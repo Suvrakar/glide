@@ -32,6 +32,12 @@ impl ShotMap {
         }
     }
 
+    /// Map for a driver with its own coordinate space (see
+    /// `InputDriver::input_space`), such as the Wayland portal, whose pointer
+    /// moves in the stream's logical `space_w` x `space_h` units with the
+    /// origin at the stream's top-left. Screenshot pixels are scaled straight
+    /// into that space: no monitor origin and no extra display scale
+    /// (`input_scale` 1.0), because the driver already works in logical units.
     pub fn for_input_space(shot_w: u32, shot_h: u32, space_w: u32, space_h: u32) -> ShotMap {
         ShotMap {
             shot_w: shot_w.max(1),

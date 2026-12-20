@@ -7,7 +7,7 @@ use glide_capture::{CaptureError, Capturer, Frame, Screen};
 use glide_core::Action;
 use glide_input::{to_portal_cmds, InputDriver, InputError};
 
-use crate::{PortalError, PortalSession};
+use crate::{PortalError, PortalSession, SessionMode};
 
 /// Physical frame pixels per portal-stream unit.
 fn scale_of(frame_w: u32, stream_w: u32) -> f32 {
@@ -57,11 +57,13 @@ impl InputDriver for PortalDriver {
     }
 }
 
-/// Opens one portal session (one consent dialog) and returns both halves.
+/// Opens one portal session (one consent dialog) and returns both halves. In
+/// [`SessionMode::CaptureOnly`] the driver refuses every action.
 pub fn open_portal(
+    mode: SessionMode,
     restore_token_file: Option<PathBuf>,
 ) -> Result<(PortalCapturer, PortalDriver), PortalError> {
-    let session = PortalSession::open(restore_token_file)?;
+    let session = PortalSession::open(mode, restore_token_file)?;
     Ok((
         PortalCapturer {
             session: session.clone(),

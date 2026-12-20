@@ -1,4 +1,5 @@
-//! The shared RemoteDesktop+ScreenCast portal session.
+//! The portal session: ScreenCast only (capture-only), or RemoteDesktop with a
+//! ScreenCast stream (capture + control).
 //!
 //! A worker thread owns the ashpd proxies and the portal `Session` and runs a
 //! tokio current-thread runtime to drive them. ashpd itself is built with its
@@ -19,7 +20,9 @@ use std::time::Duration;
 use ashpd::desktop::remote_desktop::{
     Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions,
 };
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::screencast::{
+    CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream,
+};
 use ashpd::desktop::{PersistMode, Session};
 use glide_input::PortalCmd;
 
@@ -52,6 +55,49 @@ impl From<std::io::Error> for PortalError {
     }
 }
 
+/// What a [`PortalSession`] may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// A plain ScreenCast session: frames only, no input, never persisted.
+    CaptureOnly,
+    /// RemoteDesktop + ScreenCast: frames and pointer/keyboard input. May be
+    /// remembered with a restore token.
+    Control,
+}
+
+/// The restore token file actually used: only control sessions read or write
+/// one, so a capture-only run never touches remote-control permission.
+fn token_file_for(mode: SessionMode, file: Option<PathBuf>) -> Option<PathBuf> {
+    match mode {
+        SessionMode::Control => file,
+        SessionMode::CaptureOnly => None,
+    }
+}
+
+/// Persist only a control session that has somewhere to store the token.
+fn persist_mode(mode: SessionMode, has_token_file: bool) -> PersistMode {
+    if mode == SessionMode::Control && has_token_file {
+        PersistMode::ExplicitlyRevoked
+    } else {
+        PersistMode::DoNot
+    }
+}
+
+/// The live portal session, owned by the worker thread.
+enum Live {
+    Capture(Session<Screencast>),
+    Control(RemoteDesktop, Session<RemoteDesktop>),
+}
+
+impl Live {
+    async fn close(&self) {
+        let _ = match self {
+            Live::Capture(s) => s.close().await,
+            Live::Control(_, s) => s.close().await,
+        };
+    }
+}
+
 enum Job {
     Run(Vec<PortalCmd>, mpsc::Sender<Result<(), PortalError>>),
 }
@@ -63,7 +109,8 @@ struct Started {
     remote: Option<OwnedFd>,
 }
 
-/// One live RemoteDesktop+ScreenCast session: frames in, input out.
+/// One live portal session: frames in, and (in [`SessionMode::Control`])
+/// input out.
 pub struct PortalSession {
     // Field order matters for Drop: stop PipeWire first, then close the portal
     // session by dropping the job sender and joining the worker.
@@ -73,21 +120,32 @@ pub struct PortalSession {
     store: Arc<FrameStore>,
     last_seen: Mutex<u64>,
     size: (u32, u32),
+    mode: SessionMode,
 }
 
 impl PortalSession {
     /// Opens the session. Blocks until the portal session has started (this
-    /// may show the desktop's consent dialog), saves the new restore token
-    /// (mode 0600) to `restore_token_file`, starts the PipeWire frame thread
-    /// and waits up to 5 s for the first frame.
-    pub fn open(restore_token_file: Option<PathBuf>) -> Result<Arc<PortalSession>, PortalError> {
+    /// may show the desktop's consent dialog), starts the PipeWire frame
+    /// thread and waits up to 5 s for the first frame.
+    ///
+    /// In [`SessionMode::Control`] with a `restore_token_file`, the session is
+    /// persisted: the saved token is offered to skip the dialog, and the new
+    /// one is saved (mode 0600). Without a file, or in
+    /// [`SessionMode::CaptureOnly`] (which ignores the file), nothing is
+    /// persisted, read or written.
+    pub fn open(
+        mode: SessionMode,
+        restore_token_file: Option<PathBuf>,
+    ) -> Result<Arc<PortalSession>, PortalError> {
+        let restore_token_file = token_file_for(mode, restore_token_file);
+        let persist = persist_mode(mode, restore_token_file.is_some());
         let token = restore_token_file.as_deref().and_then(read_token);
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (start_tx, start_rx) = mpsc::channel::<Result<Started, PortalError>>();
 
         let worker = thread::Builder::new()
             .name("glide-portal-session".into())
-            .spawn(move || worker_main(token, start_tx, job_rx))?;
+            .spawn(move || worker_main(mode, persist, token, start_tx, job_rx))?;
 
         let started = match start_rx.recv() {
             Ok(Ok(s)) => s,
@@ -108,6 +166,7 @@ impl PortalSession {
             store: Arc::new(FrameStore::default()),
             last_seen: Mutex::new(0),
             size: started.size.unwrap_or((0, 0)),
+            mode,
         };
 
         if let (Some(path), Some(tok)) = (&restore_token_file, &started.restore_token) {
@@ -161,7 +220,11 @@ impl PortalSession {
 
     /// Executes `cmds` in order on the session worker. On error, pressed keys
     /// and buttons are released (best effort) before the error is returned.
+    /// A capture-only session refuses all input.
     pub fn run(&self, cmds: Vec<PortalCmd>) -> Result<(), PortalError> {
+        if self.mode == SessionMode::CaptureOnly {
+            return Err(PortalError::Portal("capture-only session".into()));
+        }
         let (tx, rx) = mpsc::channel();
         let gone = || PortalError::Portal("session worker exited".into());
         self.jobs
@@ -220,6 +283,8 @@ fn write_token(path: &Path, token: &str) -> Result<(), PortalError> {
 }
 
 fn worker_main(
+    mode: SessionMode,
+    persist: PersistMode,
     token: Option<String>,
     start_tx: mpsc::Sender<Result<Started, PortalError>>,
     job_rx: mpsc::Receiver<Job>,
@@ -234,8 +299,13 @@ fn worker_main(
             return;
         }
     };
-    let opened = rt.block_on(start_session(token.as_deref()));
-    let (rd, session, started) = match opened {
+    let opened = rt.block_on(async {
+        match mode {
+            SessionMode::CaptureOnly => start_capture().await,
+            SessionMode::Control => start_control(persist, token.as_deref()).await,
+        }
+    });
+    let (live, started) = match opened {
         Ok(v) => v,
         Err(e) => {
             let _ = start_tx.send(Err(e));
@@ -244,24 +314,81 @@ fn worker_main(
     };
     let node_id = started.node_id;
     if start_tx.send(Ok(started)).is_err() {
-        let _ = rt.block_on(session.close());
+        rt.block_on(live.close());
         return;
     }
     // Runs until every job sender is dropped (PortalSession dropped).
     while let Ok(job) = job_rx.recv() {
         match job {
             Job::Run(cmds, reply) => {
-                let res = rt.block_on(run_cmds(&rd, &session, node_id, &cmds));
+                let res = match &live {
+                    Live::Control(rd, session) => {
+                        rt.block_on(run_cmds(rd, session, node_id, &cmds))
+                    }
+                    Live::Capture(_) => Err(PortalError::Portal("capture-only session".into())),
+                };
                 let _ = reply.send(res);
             }
         }
     }
-    let _ = rt.block_on(session.close());
+    rt.block_on(live.close());
 }
 
-async fn start_session(
+/// Builds [`Started`] from the first stream of a started session.
+fn started_from(
+    streams: &[Stream],
+    restore_token: Option<&str>,
+    remote: Option<OwnedFd>,
+    what: &str,
+) -> Result<Started, PortalError> {
+    let stream = streams
+        .first()
+        .ok_or_else(|| PortalError::Portal(format!("{what} session has no ScreenCast stream")))?;
+    let size = stream
+        .size()
+        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+        .filter(|&(w, h)| w > 0 && h > 0);
+    Ok(Started {
+        node_id: stream.pipe_wire_node_id(),
+        size,
+        restore_token: restore_token.map(str::to_string),
+        remote,
+    })
+}
+
+/// A plain ScreenCast session: one monitor, embedded cursor, not persisted.
+async fn start_capture() -> Result<(Live, Started), PortalError> {
+    let sc = Screencast::new().await?;
+    let session = sc.create_session(Default::default()).await?;
+    sc.select_sources(
+        &session,
+        SelectSourcesOptions::default()
+            .set_sources(SourceType::MONITOR)
+            .set_multiple(false)
+            .set_cursor_mode(CursorMode::EMBEDDED)
+            .set_persist_mode(PersistMode::DoNot),
+    )
+    .await?
+    .response()?;
+    let resp = sc
+        .start(&session, None, Default::default())
+        .await?
+        .response()?;
+    // Sandboxed apps can only reach the stream through this fd; outside a
+    // sandbox the default daemon works too, so failure is not fatal.
+    let remote = sc
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .ok();
+    // No restore token is kept for capture-only sessions.
+    let started = started_from(resp.streams(), None, remote, "ScreenCast")?;
+    Ok((Live::Capture(session), started))
+}
+
+async fn start_control(
+    persist: PersistMode,
     token: Option<&str>,
-) -> Result<(RemoteDesktop, Session<RemoteDesktop>, Started), PortalError> {
+) -> Result<(Live, Started), PortalError> {
     let rd = RemoteDesktop::new().await?;
     let sc = Screencast::new().await?;
     let session = rd.create_session(Default::default()).await?;
@@ -270,7 +397,7 @@ async fn start_session(
         &session,
         SelectDevicesOptions::default()
             .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-            .set_persist_mode(PersistMode::ExplicitlyRevoked)
+            .set_persist_mode(persist)
             .set_restore_token(token),
     )
     .await?
@@ -293,28 +420,17 @@ async fn start_session(
         .start(&session, None, Default::default())
         .await?
         .response()?;
-    let stream = resp.streams().first().ok_or_else(|| {
-        PortalError::Portal(
-            "RemoteDesktop session has no ScreenCast stream (portal too old?)".into(),
-        )
-    })?;
-    let size = stream
-        .size()
-        .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
-        .filter(|&(w, h)| w > 0 && h > 0);
-    // Sandboxed apps can only reach the stream through this fd; outside a
-    // sandbox the default daemon works too, so failure is not fatal.
     let remote = sc
         .open_pipe_wire_remote(&session, Default::default())
         .await
         .ok();
-    let started = Started {
-        node_id: stream.pipe_wire_node_id(),
-        size,
-        restore_token: resp.restore_token().map(str::to_string),
+    let started = started_from(
+        resp.streams(),
+        resp.restore_token(),
         remote,
-    };
-    Ok((rd, session, started))
+        "RemoteDesktop (portal too old?)",
+    )?;
+    Ok((Live::Control(rd, session), started))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -430,10 +546,39 @@ mod tests {
     }
 
     #[test]
+    fn capture_only_never_uses_a_restore_token() {
+        let f = Some(PathBuf::from("/tmp/tok"));
+        assert_eq!(token_file_for(SessionMode::CaptureOnly, f.clone()), None);
+        assert_eq!(token_file_for(SessionMode::Control, f.clone()), f);
+        assert_eq!(token_file_for(SessionMode::Control, None), None);
+    }
+
+    #[test]
+    fn persist_only_for_control_with_a_token_file() {
+        assert_eq!(
+            persist_mode(SessionMode::Control, true),
+            PersistMode::ExplicitlyRevoked
+        );
+        assert_eq!(
+            persist_mode(SessionMode::Control, false),
+            PersistMode::DoNot
+        );
+        assert_eq!(
+            persist_mode(SessionMode::CaptureOnly, true),
+            PersistMode::DoNot
+        );
+        assert_eq!(
+            persist_mode(SessionMode::CaptureOnly, false),
+            PersistMode::DoNot
+        );
+    }
+
+    #[test]
     #[ignore = "shows the desktop permission dialog; run manually on Wayland"]
     fn open_session_and_grab_frame() {
         let token = std::env::temp_dir().join("glide-portal-manual-token");
-        let s = PortalSession::open(Some(token)).expect("open portal session");
+        let s =
+            PortalSession::open(SessionMode::Control, Some(token)).expect("open portal session");
         let (w, h) = s.stream_size();
         assert!(w > 0 && h > 0, "stream size {w}x{h}");
         let (fw, fh, rgba) = s.latest_frame().expect("frame");

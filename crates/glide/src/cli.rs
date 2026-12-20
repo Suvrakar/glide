@@ -64,7 +64,7 @@ pub enum Command {
         /// Maximum input actions per session.
         #[arg(long, default_value_t = 200)]
         max_actions: u32,
-        /// Accepted for compatibility; screenshot size is chosen per call by the client.
+        /// Default screenshot long side when the client doesn't specify one (256-2048, default 1280).
         #[arg(long)]
         max_side: Option<u32>,
     },

@@ -44,10 +44,10 @@ async fn main() -> Result<()> {
 
     if let Command::Mcp {
         max_actions,
-        max_side: _,
+        max_side,
     } = &cli.command
     {
-        if let Err(e) = run_mcp(cli.dry_run, *max_actions).await {
+        if let Err(e) = run_mcp(cli.dry_run, *max_actions, *max_side).await {
             eprintln!(
                 "glide: error: {}",
                 glide_safety::sanitize(&format!("{e:#}"), 2000)
@@ -90,17 +90,23 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&action)?);
         return Ok(());
     }
-    let (_capturer, mut input) = backend::open_backend(backend::detect())?;
+    let kind = backend::detect();
+    // Only the portal reads the config here, so a broken config file does not
+    // break plain X11/Windows/macOS input.
+    let remember = kind != backend::BackendKind::Portal
+        || config::load(None)?.safety.remember_portal_permission;
+    let (_capturer, mut input) = backend::open_backend(kind, remember)?;
     input.perform(&action)?;
     Ok(())
 }
 
 /// Runs the MCP stdio server. stdout carries protocol frames only; logs go to stderr.
-async fn run_mcp(dry_run: bool, max_actions: u32) -> Result<()> {
+async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Result<()> {
     use glide_mcp::{serve_stdio, Desktop, GlideServer, WorkerConfig, WorkerHandle};
     use glide_safety::{AuditLog, DialogConfirmer, Policy};
 
     let cfg = config::load(None)?;
+    let remember = cfg.safety.remember_portal_permission;
     let mut policy = Policy::default();
     if let Some(words) = cfg.safety.confirm_words.clone() {
         policy.confirm_words = words;
@@ -114,7 +120,7 @@ async fn run_mcp(dry_run: bool, max_actions: u32) -> Result<()> {
             let c = backend::open_capturer(kind).map_err(|e| format!("{e:#}"))?;
             (c, Box::new(glide_input::RecordingDriver::new()))
         } else {
-            backend::open_backend(kind).map_err(|e| format!("{e:#}"))?
+            backend::open_backend(kind, remember).map_err(|e| format!("{e:#}"))?
         };
         let audit = match config::dirs() {
             Some(d) => match AuditLog::create(&d.data_dir().join("audit")) {
@@ -143,7 +149,11 @@ async fn run_mcp(dry_run: bool, max_actions: u32) -> Result<()> {
     let worker = WorkerHandle::spawn(WorkerConfig { max_actions }, make)
         .context("starting desktop worker")?;
     eprintln!("glide: MCP server on stdio (max {max_actions} actions)");
-    serve_stdio(GlideServer::new(worker)).await
+    let mut server = GlideServer::new(worker);
+    if let Some(n) = max_side {
+        server = server.with_default_max_side(n);
+    }
+    serve_stdio(server).await
 }
 
 async fn run_do(
@@ -231,7 +241,7 @@ async fn run_do(
     let (capturer, mut real_input): (Box<dyn Capturer>, Option<Box<dyn InputDriver>>) = if dry_run {
         (backend::open_capturer(kind)?, None)
     } else {
-        let (c, i) = backend::open_backend(kind)?;
+        let (c, i) = backend::open_backend(kind, cfg.safety.remember_portal_permission)?;
         (c, Some(i))
     };
     let mut dry_input = RecordingDriver::new();

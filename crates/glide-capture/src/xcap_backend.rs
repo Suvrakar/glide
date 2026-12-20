@@ -5,7 +5,7 @@ use crate::{CaptureError, Capturer, Frame, Screen};
 pub struct XcapCapturer;
 
 const WAYLAND_HINT: &str =
-    " (Wayland: allow the screenshot permission if your desktop asks; GNOME/KDE portal or wlroots required)";
+    " (Wayland: glide uses the desktop portal by default; this X11/xcap path was forced or failed)";
 
 fn backend_error(msg: String, wayland: bool) -> CaptureError {
     if wayland {
@@ -50,7 +50,10 @@ mod tests {
     fn backend_error_adds_wayland_hint() {
         let e = backend_error("boom".into(), true).to_string();
         assert!(e.contains("boom"));
-        assert!(e.contains("Wayland: allow the screenshot permission"));
+        assert!(
+            e.contains("(Wayland: glide uses the desktop portal by default; this X11/xcap path was forced or failed)"),
+            "{e}"
+        );
     }
 
     #[test]
