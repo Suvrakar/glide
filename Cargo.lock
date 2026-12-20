@@ -1140,6 +1140,7 @@ dependencies = [
  "ctrlc",
  "directories",
  "embed-manifest",
+ "glide-a11y",
  "glide-capture",
  "glide-core",
  "glide-engine",

@@ -106,7 +106,17 @@ fn mcp_help_lists_max_actions() {
         .args(["mcp", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("--max-actions"));
+        .stdout(predicate::str::contains("--max-actions"))
+        .stdout(predicate::str::contains("--no-a11y"));
+}
+
+#[test]
+fn do_help_lists_no_a11y() {
+    glide()
+        .args(["do", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--no-a11y"));
 }
 
 /// `glide mcp` must write nothing but JSON-RPC frames to stdout, and must
@@ -124,7 +134,7 @@ fn mcp_stdout_is_protocol_only_and_lists_tools() {
     .join("\n")
         + "\n";
     let out = glide()
-        .args(["--dry-run", "mcp"])
+        .args(["--dry-run", "mcp", "--no-a11y"])
         .env("GLIDE_BACKEND", "x11")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")

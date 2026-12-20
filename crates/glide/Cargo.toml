@@ -26,6 +26,7 @@ glide-engine.workspace = true
 glide-models.workspace = true
 glide-safety.workspace = true
 glide-mcp.workspace = true
+glide-a11y.workspace = true
 anthropic.workspace = true
 tokio.workspace = true
 serde.workspace = true
