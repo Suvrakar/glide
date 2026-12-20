@@ -137,6 +137,8 @@ glide setup --config ./my.toml   # another file
 
 ## Desktop app (`glide gui`)
 
+<p align="center"><img src="assets/glide-gui.png" alt="The Glide desktop app: type a task, dry run, Go" width="85%"></p>
+
 ```bash
 glide gui
 ```
