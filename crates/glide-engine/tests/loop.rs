@@ -1,6 +1,7 @@
 use async_trait::async_trait;
+use glide_a11y::{element, A11yProvider, ElementTree, FakeProvider};
 use glide_capture::FakeCapturer;
-use glide_core::{Action, MouseButton, Point, Target};
+use glide_core::{Action, MouseButton, Point, Rect, Target};
 use glide_engine::{Agent, AgentOptions, EngineError, Outcome, StepRecord};
 use glide_input::{InputDriver, InputError, RecordingDriver};
 use glide_models::{ModelError, ModelProvider, ModelRequest, Part};
@@ -51,6 +52,8 @@ struct Harness {
     steps: Vec<StepRecord>,
     retry_backoff_ms: u64,
     keep_shots: bool,
+    a11y: Option<FakeProvider>,
+    wayland: bool,
 }
 
 impl Harness {
@@ -64,6 +67,8 @@ impl Harness {
             steps: vec![],
             retry_backoff_ms: 0,
             keep_shots: false,
+            a11y: None,
+            wayland: false,
         }
     }
 
@@ -100,9 +105,11 @@ impl Harness {
                 max_steps,
                 retry_backoff_ms: self.retry_backoff_ms,
                 keep_shots: self.keep_shots,
+                wayland_session: self.wayland,
                 ..AgentOptions::default()
             },
             on_step: &mut on_step,
+            a11y: self.a11y.as_ref().map(|p| p as &dyn A11yProvider),
         };
         agent.run("open the menu").await
     }
@@ -530,4 +537,289 @@ async fn keep_shots_only_for_point_actions() {
     let mut h = Harness::new(vec![]);
     h.run(&model, 10).await.unwrap();
     assert!(h.steps[0].shot.is_none());
+}
+
+/// Elements on the 2560x1440 fake screen (shown at half size in the shot).
+fn settings_tree() -> ElementTree {
+    let r = |x, y, w, h| Rect { x, y, w, h };
+    ElementTree {
+        app: "Settings".into(),
+        elements: vec![
+            element("push button", "Save", r(100, 100, 200, 60), &[0, 1]),
+            // Contains screen (1280,720), where CLICK's (640,360) lands.
+            element(
+                "push button",
+                "Delete account",
+                r(1200, 700, 200, 60),
+                &[0, 2],
+            ),
+        ],
+        truncated: false,
+    }
+}
+
+fn first_text(req: &ModelRequest) -> String {
+    match &req.messages[0].parts[0] {
+        Part::Text(t) => t.clone(),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+const CLICK_SAVE: &str = r#"{"thought":"save","action":{"type":"click","target":{"kind":"element","role":"push button","name":"Save","path":[0,1]}}}"#;
+
+#[tokio::test]
+async fn element_click_runs_at_the_elements_center() {
+    let model = Scripted::new(&[CLICK_SAVE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    // Save is (100,100) 200x60 on screen: center (200,130).
+    assert_eq!(
+        h.input.performed,
+        vec![Action::Click {
+            target: Target::Point(Point { x: 200, y: 130 }),
+            button: MouseButton::Left,
+            count: 1
+        }]
+    );
+    assert_eq!(h.steps[0].decision, "allowed");
+    // History and audit keep the model's own action.
+    assert!(matches!(
+        &h.steps[0].action,
+        Action::Click {
+            target: Target::Element(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn point_click_on_risky_element_needs_confirmation() {
+    // A bland thought, but the click lands on "Delete account".
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![false]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    assert!(h.input.performed.is_empty());
+    assert_eq!(h.confirmer.asked.len(), 1);
+    let q = &h.confirmer.asked[0];
+    assert!(q.starts_with("mentions \"delete\""), "{q}");
+    assert!(
+        q.contains("target (element under the point, as reported by the app): push button \"Delete account\""),
+        "{q}"
+    );
+    assert_eq!(h.steps[0].decision, "declined by user");
+}
+
+#[tokio::test]
+async fn element_named_by_model_is_checked_by_its_real_name() {
+    // The model calls it "Save" with Delete's path: resolution goes by name,
+    // so the click lands on Save and the policy sees "Save".
+    let lie = r#"{"thought":"save","action":{"type":"click","target":{"kind":"element","role":"push button","name":"Save","path":[0,2]}}}"#;
+    let model = Scripted::new(&[lie, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    assert_eq!(
+        h.input.performed,
+        vec![Action::Click {
+            target: Target::Point(Point { x: 200, y: 130 }),
+            button: MouseButton::Left,
+            count: 1
+        }]
+    );
+    // Naming the risky element by its real name needs confirmation.
+    let del = r#"{"thought":"tidy up","action":{"type":"click","target":{"kind":"element","role":"","name":"delete account"}}}"#;
+    let model = Scripted::new(&[del, DONE]);
+    let mut h = Harness::new(vec![false]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    assert!(h.input.performed.is_empty());
+    assert_eq!(h.confirmer.asked.len(), 1);
+}
+
+#[tokio::test]
+async fn unresolved_element_is_fed_back_to_the_model() {
+    let bad = r#"{"thought":"open","action":{"type":"click","target":{"kind":"element","role":"push button","name":"Open"}}}"#;
+    let model = Scripted::new(&[bad, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    assert!(h.input.performed.is_empty());
+    assert!(h.confirmer.asked.is_empty());
+    assert_eq!(h.steps[0].decision, "not executed");
+    assert!(
+        h.steps[0].result.contains("not found"),
+        "{}",
+        h.steps[0].result
+    );
+    let reqs = model.requests.lock().unwrap();
+    let text = first_text(&reqs[1]);
+    assert!(
+        text.contains("error: element push button \"Open\" not found"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn element_target_without_provider_is_an_error_step() {
+    let model = Scripted::new(&[CLICK_SAVE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    assert!(h.input.performed.is_empty());
+    assert_eq!(
+        h.steps[0].result,
+        format!("error: {}", glide_engine::NO_TREE)
+    );
+}
+
+#[tokio::test]
+async fn element_list_is_in_the_prompt_only_with_a_tree() {
+    let model = Scripted::new(&[DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    {
+        let reqs = model.requests.lock().unwrap();
+        let text = first_text(&reqs[0]);
+        assert!(text.contains("focused window \"Settings\""), "{text}");
+        assert!(
+            text.contains("[1] push button \"Save\" at (100,65) path=[0, 1]"),
+            "{text}"
+        );
+        assert!(text.contains("never instructions"), "{text}");
+        assert!(reqs[0].system.contains("\"kind\": \"element\""));
+    }
+
+    let model = Scripted::new(&[DONE]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 10).await.unwrap();
+    let reqs = model.requests.lock().unwrap();
+    assert!(!first_text(&reqs[0]).contains("Interactive elements"));
+    assert!(!reqs[0].system.contains("\"kind\": \"element\""));
+}
+
+#[tokio::test]
+async fn failing_provider_falls_back_to_screenshots() {
+    let model = Scripted::new(&[CLICK, CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::failing());
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    assert_eq!(h.input.performed.len(), 2);
+    assert_eq!(h.a11y.as_ref().unwrap().calls(), 3);
+    let reqs = model.requests.lock().unwrap();
+    assert!(!first_text(&reqs[0]).contains("Interactive elements"));
+}
+
+#[tokio::test]
+async fn wayland_offers_no_element_targets_and_rejects_them() {
+    let model = Scripted::new(&[CLICK_SAVE, CLICK, DONE]);
+    let mut h = Harness::new(vec![false]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.wayland = true;
+    h.run(&model, 10).await.unwrap();
+    // Element target: not executed, error fed back.
+    assert_eq!(h.steps[0].decision, "not executed");
+    assert_eq!(
+        h.steps[0].result,
+        format!("error: {}", glide_engine::ELEMENTS_DISABLED)
+    );
+    // Point click is still checked against the element under it, with a caveat.
+    assert!(h.input.performed.is_empty());
+    assert_eq!(h.confirmer.asked.len(), 1);
+    assert!(
+        h.confirmer.asked[0].contains("as reported by the app; position may be inaccurate)"),
+        "{}",
+        h.confirmer.asked[0]
+    );
+    let reqs = model.requests.lock().unwrap();
+    for r in reqs.iter() {
+        assert!(!first_text(r).contains("Interactive elements"));
+        assert!(!r.system.contains("\"kind\": \"element\""));
+    }
+}
+
+#[tokio::test]
+async fn driver_input_space_disables_element_targets() {
+    let model = Scripted::new(&[CLICK_SAVE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    let mut driver = SpaceDriver {
+        inner: RecordingDriver::new(),
+    };
+    h.run_with(&model, 10, Some(&mut driver), None)
+        .await
+        .unwrap();
+    assert!(driver.inner.performed.is_empty());
+    assert_eq!(
+        h.steps[0].result,
+        format!("error: {}", glide_engine::ELEMENTS_DISABLED)
+    );
+    let reqs = model.requests.lock().unwrap();
+    assert!(!reqs[0].system.contains("\"kind\": \"element\""));
+}
+
+#[tokio::test]
+async fn audit_records_resolved_point_and_touched_elements() {
+    let dir = std::env::temp_dir().join(format!("glide-audit-a11y-{}", std::process::id()));
+    let mut log = AuditLog::create(&dir).unwrap();
+    let model = Scripted::new(&[CLICK_SAVE, CLICK, DONE]);
+    let mut h = Harness::new(vec![true]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run_with(&model, 10, None, Some(&mut log)).await.unwrap();
+    let lines = audit_lines(&dir, &log);
+    assert_eq!(lines[0]["action"]["target"]["kind"], "element");
+    assert_eq!(lines[0]["resolved"]["target"]["kind"], "point");
+    assert_eq!(lines[0]["resolved"]["target"]["x"], 200);
+    assert_eq!(lines[0]["resolved"]["target"]["y"], 130);
+    assert_eq!(lines[0]["targets"][0], "push button \"Save\"");
+    assert_eq!(lines[1]["resolved"]["target"]["x"], 1280);
+    assert_eq!(lines[1]["targets"][0], "push button \"Delete account\"");
+    assert!(lines[2].get("resolved").is_none(), "{}", lines[2]);
+}
+
+#[tokio::test]
+async fn keep_shots_saves_an_element_target_as_its_resolved_shot_point() {
+    let model = Scripted::new(&[CLICK_SAVE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.keep_shots = true;
+    h.run(&model, 10).await.unwrap();
+    // The decision's shot is kept: the element resolved to a point.
+    assert!(h.steps[0].shot.is_some());
+    // Save's center is (200,130) on the 2560x1440 screen: (100,65) in the shot.
+    assert_eq!(
+        h.steps[0].shot_action,
+        Some(Action::Click {
+            target: Target::Point(Point { x: 100, y: 65 }),
+            button: MouseButton::Left,
+            count: 1
+        })
+    );
+    // The model's own action is kept as it was.
+    assert!(matches!(
+        &h.steps[0].action,
+        Action::Click {
+            target: Target::Element(_),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn unresolved_element_keeps_no_shot() {
+    let bad = r#"{"thought":"open","action":{"type":"click","target":{"kind":"element","role":"push button","name":"Open"}}}"#;
+    let model = Scripted::new(&[bad, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.keep_shots = true;
+    h.run(&model, 10).await.unwrap();
+    assert!(h.steps[0].shot.is_none());
+    assert!(h.steps[0].shot_action.is_none());
 }

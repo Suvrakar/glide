@@ -68,7 +68,10 @@ pub fn skill_from_trace(
                 r.step
             ));
         }
-        let target = match primary_point(&r.action) {
+        // An element target is saved as the point it resolved to, in the
+        // shot's pixels: skills replay points only.
+        let action = r.shot_action.as_ref().unwrap_or(&r.action);
+        let target = match primary_point(action) {
             Some(p) => {
                 let Some(shot) = &r.shot else {
                     return bad(format!(
@@ -82,7 +85,7 @@ pub fn skill_from_trace(
         };
         steps.push(Step {
             intent,
-            action: r.action.clone(),
+            action: action.clone(),
             target,
         });
     }
@@ -130,7 +133,10 @@ mod tests {
             action,
             decision: decision.into(),
             result: result.into(),
+            resolved: None,
+            targets: Vec::new(),
             shot: Some(frame()),
+            shot_action: None,
         }
     }
 
@@ -214,6 +220,42 @@ mod tests {
     fn point_action_without_shot_is_an_error() {
         let mut r = rec(1, click(5, 5), "allowed", "ok");
         r.shot = None;
+        assert!(skill_from_trace("demo", "t", &[r]).is_err());
+    }
+
+    #[test]
+    fn element_target_is_saved_as_its_resolved_point() {
+        let mut r = rec(
+            1,
+            Action::Click {
+                target: Target::Element(glide_core::ElementRef {
+                    role: "button".into(),
+                    name: "Save".into(),
+                    path: vec![],
+                }),
+                button: MouseButton::Left,
+                count: 2,
+            },
+            "allowed",
+            "ok",
+        );
+        r.shot_action = Some(Action::Click {
+            target: Target::Point(Point { x: 60, y: 30 }),
+            button: MouseButton::Left,
+            count: 2,
+        });
+        let s = skill_from_trace("demo", "t", &[r.clone()]).unwrap();
+        assert_eq!(
+            s.steps[0].action,
+            Action::Click {
+                target: Target::Point(Point { x: 60, y: 30 }),
+                button: MouseButton::Left,
+                count: 2,
+            }
+        );
+        assert_eq!(s.steps[0].target.as_ref().unwrap().fallback_point, [60, 30]);
+        // Unresolved, it can't be saved.
+        r.shot_action = None;
         assert!(skill_from_trace("demo", "t", &[r]).is_err());
     }
 

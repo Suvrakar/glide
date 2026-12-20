@@ -17,6 +17,7 @@ serde.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true
 glide-engine.workspace = true
+glide-a11y.workspace = true
 glide-input.workspace = true
 glide-models.workspace = true
 glide-safety.workspace = true

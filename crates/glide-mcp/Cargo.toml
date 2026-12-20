@@ -15,6 +15,7 @@ glide-input.workspace = true
 glide-engine.workspace = true
 glide-safety.workspace = true
 glide-skills.workspace = true
+glide-a11y.workspace = true
 serde_json.workspace = true
 rmcp.workspace = true
 tokio = { workspace = true, features = ["sync"] }

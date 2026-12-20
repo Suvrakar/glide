@@ -13,6 +13,13 @@ pub struct AuditEntry {
     pub risk: String,
     pub decision: String,
     pub result: String,
+    /// The action as performed, with targets resolved to input coordinates
+    /// (when it has targets).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<Action>,
+    /// Elements the action touched, as the accessibility tree names them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
 }
 
 /// Append-only JSON Lines log of every agent step.
@@ -81,6 +88,8 @@ mod tests {
             risk: "safe".into(),
             decision: "allowed".into(),
             result: "ok".into(),
+            resolved: None,
+            targets: vec![],
         };
         log.record(&e).unwrap();
         log.record(&AuditEntry {
@@ -99,6 +108,8 @@ mod tests {
         assert_eq!(lines[0]["action"]["type"], "wait");
         assert!(lines[0]["ts"].as_u64().unwrap() > 0);
         assert_eq!(lines[1]["action"], serde_json::Value::Null);
+        // Empty grounding fields are left out of the line.
+        assert!(lines[0].get("resolved").is_none() && lines[0].get("targets").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -9,7 +9,7 @@
 //! Skill files are untrusted: input size, nesting and YAML aliases are
 //! bounded before parsing (see `prescan`), unknown fields are rejected, and
 //! every string, count and coordinate is capped by [`Skill::validate`].
-use glide_core::Action;
+use glide_core::{Action, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -261,6 +261,18 @@ fn render_step(
     Ok(out)
 }
 
+/// Whether any target of `a` is an accessibility element (skills replay
+/// points only).
+fn has_element_target(a: &Action) -> bool {
+    let el = |t: &Target| matches!(t, Target::Element(_));
+    match a {
+        Action::Click { target, .. } => el(target),
+        Action::Scroll { target, .. } => target.as_ref().is_some_and(el),
+        Action::Drag { from, to } => el(from) || el(to),
+        _ => false,
+    }
+}
+
 /// Caps that apply to a concrete (bound) step: intent length and action.
 fn check_concrete_step(i: usize, step: &Step) -> Result<(), SkillError> {
     let bad = |m: String| Err(SkillError::Invalid(format!("step {}: {m}", i + 1)));
@@ -269,6 +281,9 @@ fn check_concrete_step(i: usize, step: &Step) -> Result<(), SkillError> {
     }
     if let Err(e) = step.action.validate() {
         return bad(e.to_string());
+    }
+    if has_element_target(&step.action) {
+        return bad("element targets are not supported in skills; use a point".into());
     }
     if let Some(t) = &step.target {
         if let Err(m) = validate_target(t) {
@@ -403,7 +418,7 @@ impl Skill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glide_core::{Key, MouseButton, Point, Target};
+    use glide_core::{ElementRef, Key, MouseButton, Point};
 
     const EXAMPLE: &str = r#"version: 1
 name: new-text-note
@@ -454,6 +469,23 @@ steps:
             action,
             target: None,
         }
+    }
+
+    #[test]
+    fn element_targets_are_rejected() {
+        let mut s = rich_skill();
+        s.steps[0].action = Action::Click {
+            target: Target::Element(ElementRef {
+                role: "button".into(),
+                name: "Send".into(),
+                path: vec![],
+            }),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        s.steps[0].target = None;
+        let e = s.validate().unwrap_err().to_string();
+        assert!(e.contains("element targets"), "{e}");
     }
 
     fn rich_skill() -> Skill {

@@ -1,9 +1,13 @@
 //! Replaying a skill: per step capture → locate → (heal) → policy/confirm →
 //! map → input → audit. No model calls unless a step needs healing.
 use crate::{locate, make_target, Gray, Located, Skill, SkillError, Step, StepTarget};
+use glide_a11y::A11yProvider;
 use glide_capture::{Capturer, Frame};
 use glide_core::{Action, Point, Target};
-use glide_engine::{map_action, parse_reply, system_prompt, AgentStep, ShotMap};
+use glide_engine::{
+    audit_targets, confirm_target_line, element_targets_allowed, map_action, parse_reply,
+    resolve_targets, system_prompt, target_note, AgentStep, ShotMap, Touched, MAX_PROMPT_ELEMENTS,
+};
 use glide_input::InputDriver;
 use glide_models::{Message, ModelProvider, ModelRequest, Part};
 use glide_safety::{sanitize, strip_invisible, AuditEntry, AuditLog, Confirmer, Policy, Risk};
@@ -23,6 +27,9 @@ pub struct ReplayOptions {
     pub allow_fallback: bool,
     /// Pause between steps.
     pub step_delay_ms: u64,
+    /// Running in a Wayland session: accessibility positions can't be
+    /// trusted (the confirmation dialog says so).
+    pub wayland_session: bool,
 }
 
 impl Default for ReplayOptions {
@@ -32,6 +39,7 @@ impl Default for ReplayOptions {
             heal: true,
             allow_fallback: false,
             step_delay_ms: 300,
+            wayland_session: false,
         }
     }
 }
@@ -119,6 +127,9 @@ pub struct Replayer<'a> {
     pub cancel: Arc<AtomicBool>,
     pub options: ReplayOptions,
     pub on_step: &'a mut dyn FnMut(usize, &Step, &StepOutcome),
+    /// Accessibility tree of the focused window, if the platform has one:
+    /// the policy also sees the element under each point (stricter only).
+    pub a11y: Option<&'a dyn A11yProvider>,
 }
 
 /// How a step's action was resolved against the current screen.
@@ -333,6 +344,10 @@ struct Record<'s> {
     outcome: StepOutcome,
     decision: String,
     result: String,
+    /// The action in input coordinates, for point actions that ran or were judged.
+    resolved: Option<Action>,
+    /// Elements under the action's points, as the accessibility tree names them.
+    targets: Vec<String>,
 }
 
 impl Replayer<'_> {
@@ -358,6 +373,8 @@ impl Replayer<'_> {
                 risk: r.risk,
                 decision: r.decision.clone(),
                 result: r.result,
+                resolved: r.resolved,
+                targets: r.targets,
             };
             if let Err(e) = log.record(&entry) {
                 eprintln!("glide: audit log write failed: {e}");
@@ -367,6 +384,34 @@ impl Replayer<'_> {
         report
             .steps
             .push((r.n, r.step.intent.clone(), r.outcome, r.decision));
+    }
+
+    /// The elements under the action's points, from a fresh accessibility
+    /// snapshot. Empty without a provider, for actions without points, or
+    /// when the snapshot fails (one stderr note per run).
+    fn touched(&self, action: &Action, map: &ShotMap, warned: &mut bool) -> Vec<Touched> {
+        let Some(provider) = self.a11y else {
+            return Vec::new();
+        };
+        if points(action).is_empty() {
+            return Vec::new();
+        }
+        match provider.snapshot(MAX_PROMPT_ELEMENTS.saturating_mul(4)) {
+            // Skills carry points only; element targets are never resolved here.
+            Ok(tree) => resolve_targets(action, Some(&tree), map, false)
+                .map(|(_, t)| t)
+                .unwrap_or_default(),
+            Err(e) => {
+                if !*warned {
+                    *warned = true;
+                    eprintln!(
+                        "glide: no accessibility tree ({}); skill steps are checked against their intent only",
+                        sanitize(&e.to_string(), 300)
+                    );
+                }
+                Vec::new()
+            }
+        }
     }
 
     /// Record a step that stopped the run before anything was executed.
@@ -381,6 +426,8 @@ impl Replayer<'_> {
                 outcome: StepOutcome::Failed(why.clone()),
                 decision: "failed".into(),
                 result: why,
+                resolved: None,
+                targets: Vec::new(),
             },
         );
     }
@@ -502,6 +549,7 @@ impl Replayer<'_> {
         };
         let mut updated = skill.clone();
         let mut any_healed = false;
+        let mut a11y_warned = false;
         let last = skill.steps.len();
 
         for (i, step) in skill.steps.iter().enumerate() {
@@ -517,6 +565,8 @@ impl Replayer<'_> {
                         outcome: StepOutcome::Skipped("cancelled by user".into()),
                         decision: "cancelled by user".into(),
                         result: "not executed".into(),
+                        resolved: None,
+                        targets: Vec::new(),
                     },
                 );
                 break;
@@ -560,6 +610,8 @@ impl Replayer<'_> {
                         outcome: StepOutcome::Executed,
                         decision: "done".into(),
                         result: "ok".into(),
+                        resolved: None,
+                        targets: Vec::new(),
                     },
                 );
                 break;
@@ -570,20 +622,35 @@ impl Replayer<'_> {
                 break;
             }
 
+            // The policy also sees the element under each point, as the
+            // accessibility tree names it (stricter only).
+            let touched = match &map {
+                Some(m) => self.touched(&action, m, &mut a11y_warned),
+                None => Vec::new(),
+            };
+            let resolved = map.as_ref().map(|m| map_action(&action, m));
+            let targets = audit_targets(&touched);
+
             // The skill is untrusted, like a model: the intent is the thought.
             // A healed step is also judged on what the model said (stricter only).
             let judged = match &heal {
                 Some(h) => format!("{} {}", step.intent, h.thought),
                 None => step.intent.clone(),
             };
+            let judged = format!("{judged}{}", target_note(&touched));
             let risk = self.policy.classify(&judged, &action);
             let (decision, execute) = match &risk {
                 Risk::Safe => ("allowed".to_string(), true),
                 Risk::Deny(r) => (format!("denied: {r}"), false),
                 Risk::Confirm(r) => {
                     let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
+                    let positions_trusted = element_targets_allowed(
+                        self.options.wayland_session,
+                        self.input.input_space().is_some(),
+                    );
+                    let target = confirm_target_line(&touched, positions_trusted);
                     let mut q = format!(
-                        "{r}\n   action: {json}\n   skill step: {}",
+                        "{r}\n   action: {json}{target}\n   skill step: {}",
                         sanitize(&step.intent, 200)
                     );
                     if let Some(h) = &heal {
@@ -611,6 +678,8 @@ impl Replayer<'_> {
                         outcome: StepOutcome::Failed(decision.clone()),
                         decision,
                         result: "not executed".into(),
+                        resolved,
+                        targets,
                     },
                 );
                 break;
@@ -627,6 +696,8 @@ impl Replayer<'_> {
                         outcome: StepOutcome::Skipped("cancelled by user".into()),
                         decision: "cancelled by user".into(),
                         result: "not executed".into(),
+                        resolved,
+                        targets,
                     },
                 );
                 break;
@@ -686,6 +757,8 @@ impl Replayer<'_> {
                     outcome,
                     decision,
                     result: result.unwrap_or_else(|e| e),
+                    resolved,
+                    targets,
                 },
             );
             if failed {
@@ -821,6 +894,7 @@ mod tests {
         audit: Option<AuditLog>,
         cancel_after: Option<usize>,
         cancel_after_ms: Option<u64>,
+        a11y: Option<glide_a11y::FakeProvider>,
     }
 
     impl<'m> Setup<'m> {
@@ -833,6 +907,7 @@ mod tests {
                 audit: None,
                 cancel_after: None,
                 cancel_after_ms: None,
+                a11y: None,
             }
         }
 
@@ -871,6 +946,7 @@ mod tests {
                 cancel,
                 options: self.options,
                 on_step: &mut on_step,
+                a11y: self.a11y.as_ref().map(|p| p as &dyn A11yProvider),
             }
             .run(skill)
             .await;
@@ -1246,6 +1322,69 @@ mod tests {
         assert!(input.performed.is_empty());
     }
 
+    /// A tree whose "Delete account" button covers the click at (222, 141).
+    fn risky_tree() -> glide_a11y::ElementTree {
+        glide_a11y::ElementTree {
+            app: "Settings".into(),
+            elements: vec![glide_a11y::element(
+                "push button",
+                "Delete account",
+                glide_core::Rect {
+                    x: 200,
+                    y: 120,
+                    w: 60,
+                    h: 40,
+                },
+                &[0, 1],
+            )],
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn point_on_risky_element_asks_and_names_it() {
+        let dir = unique_dir("a11y");
+        let recorded = scene(640, 360, 7);
+        let p = Point { x: 222, y: 141 };
+        let s = skill(vec![click_step("open the menu", &recorded, p)]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(recorded);
+        setup.answers = vec![false];
+        setup.a11y = Some(glide_a11y::FakeProvider::new(risky_tree()));
+        setup.audit = Some(AuditLog::create(&dir).unwrap());
+        let (run, log) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(report.steps[0].3, "declined by user");
+        assert!(input.performed.is_empty());
+        assert_eq!(run.asked.len(), 1);
+        let q = &run.asked[0];
+        assert!(q.starts_with("mentions \"delete\""), "{q}");
+        assert!(
+            q.contains("target (element under the point, as reported by the app): push button \"Delete account\""),
+            "{q}"
+        );
+        let content = std::fs::read_to_string(log.unwrap().path()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let line: serde_json::Value =
+            serde_json::from_str(content.lines().next().unwrap()).unwrap();
+        assert_eq!(line["targets"][0], "push button \"Delete account\"");
+        assert_eq!(line["resolved"]["target"]["x"], 222);
+    }
+
+    #[tokio::test]
+    async fn failing_provider_still_runs_point_steps() {
+        let recorded = scene(640, 360, 7);
+        let p = Point { x: 222, y: 141 };
+        let s = skill(vec![click_step("open the menu", &recorded, p)]);
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(recorded);
+        setup.a11y = Some(glide_a11y::FakeProvider::failing());
+        let (run, _) = setup.run(&mut input, &s).await;
+        assert!(run.result.unwrap().succeeded());
+        assert_eq!(input.performed.len(), 1);
+        assert!(run.asked.is_empty());
+    }
+
     #[tokio::test]
     async fn audit_thought_is_the_tagged_intent() {
         let dir = unique_dir("audit");
@@ -1501,6 +1640,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             options: opts(),
             on_step: &mut on_step,
+            a11y: None,
         }
         .run(&s)
         .await

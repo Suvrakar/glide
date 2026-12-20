@@ -70,6 +70,9 @@ pub enum Command {
         /// Overwrite the --save file if it already exists.
         #[arg(long, requires = "save")]
         force: bool,
+        /// Don't read the accessibility tree (screenshots only).
+        #[arg(long)]
+        no_a11y: bool,
     },
     /// Teach a skill by doing the task yourself (X11, Windows, macOS; not Wayland).
     /// Press Ctrl+Alt+End to finish (on a Mac keyboard: Ctrl+Option+fn+Right).
@@ -110,6 +113,9 @@ pub enum Command {
         /// Config file (default: <config dir>/glide/config.toml).
         #[arg(long)]
         config: Option<std::path::PathBuf>,
+        /// Don't read the accessibility tree (screenshots only).
+        #[arg(long)]
+        no_a11y: bool,
     },
     /// Run an MCP server on stdio so Claude Code, Codex or Cursor can drive your desktop.
     Mcp {
@@ -119,6 +125,9 @@ pub enum Command {
         /// Default screenshot long side when the client doesn't specify one (256-2048, default 1280).
         #[arg(long)]
         max_side: Option<u32>,
+        /// Don't read the accessibility tree (no a11y_tree tool, no element checks).
+        #[arg(long)]
+        no_a11y: bool,
     },
 }
 

@@ -1,0 +1,20 @@
+[package]
+name = "glide-a11y"
+description = "Accessibility-tree snapshots (AT-SPI, UI Automation) for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+uiautomation.workspace = true

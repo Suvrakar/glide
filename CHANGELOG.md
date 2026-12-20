@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (v0.5: accessibility, partial)
+- Accessibility-tree grounding (`glide-a11y`: AT-SPI on Linux, UI Automation on Windows; unverified on real desktops): `glide do` lists the focused window's controls and the model can click an element by role and name; every click/scroll/drag is checked against the element under it (stricter only). Element targets are disabled on Wayland. `--no-a11y` turns it off. The audit log records the resolved action and the touched elements.
+- MCP: new `a11y_tree` tool; point actions are checked against the element under them.
+- Skills get the same element-under-point check in `glide run` and MCP `run_skill`; `glide run --no-a11y`. Skill files hold points only (element targets are rejected), and `glide do --save` saves an element click as the point it resolved to.
+
 ## Unreleased (v0.4: Skills)
 - Skills: a task saved as a single YAML file (`version: 1`, `params`, `steps`) with inline grayscale target crops, replayed with zero model calls.
 - `glide do "<task>" --save skill.yaml`: save a successful run as a skill (`--name`, `--force`; exit 3 if the task finished but the skill wasn't saved).
@@ -19,6 +24,7 @@
 - **Breaking:** action JSON keys are strings (`"combo": ["ctrl","s"]` or `"ctrl+s"`); click `button`/`count` are optional.
 - Native Wayland via xdg-desktop-portal (ScreenCast + RemoteDesktop): one consent, remembered. Auto-selected on Wayland; override with `GLIDE_BACKEND=x11|portal`.
 - MSRV is now Rust 1.94.1.
+- Release workflow (Linux x86_64, Windows x86_64, macOS arm64/x86_64 binaries + `SHA256SUMS` on `v*` tags), `install.sh` / `install.ps1` one-line installers with checksum verification, mdBook docs site (`docs/book`, deployed to GitHub Pages), issue/PR templates, `SECURITY.md` and `CODE_OF_CONDUCT.md`.
 - `glide mcp`: MCP stdio server (screenshot, click, type, key, scroll, drag, wait) for Claude Code, Codex and Cursor, with the same policy, desktop-dialog confirmation, action cap and audit log as `glide do`.
 
 ## 0.1.0 — 2026-12-18
