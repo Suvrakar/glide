@@ -1,6 +1,7 @@
 use crate::{
-    describe, element_lines, map_action, parse_reply, resolve_targets, system_prompt_with,
-    target_note, AgentStep, ShotMap, MAX_PROMPT_ELEMENTS,
+    audit_targets, confirm_target_line, element_lines, element_targets_allowed, map_action,
+    parse_reply, resolve_targets, system_prompt_with, target_note, AgentStep, ShotMap,
+    MAX_PROMPT_ELEMENTS,
 };
 use glide_a11y::{A11yProvider, ElementTree};
 use glide_capture::Capturer;
@@ -22,6 +23,10 @@ pub struct AgentOptions {
     pub retry_backoff_ms: u64,
     /// Most accessibility elements listed in one prompt.
     pub max_elements: usize,
+    /// Running in a Wayland session: accessibility positions can't be
+    /// trusted, so element targets are not offered (see
+    /// [`crate::element_targets_allowed`]).
+    pub wayland_session: bool,
 }
 
 impl Default for AgentOptions {
@@ -32,6 +37,7 @@ impl Default for AgentOptions {
             history: 8,
             retry_backoff_ms: 2000,
             max_elements: MAX_PROMPT_ELEMENTS,
+            wayland_session: false,
         }
     }
 }
@@ -43,6 +49,26 @@ pub struct StepRecord {
     pub action: Action,
     pub decision: String,
     pub result: String,
+    /// The action with targets resolved to input coordinates, if it has targets
+    /// and they were resolved.
+    pub resolved: Option<Action>,
+    /// Elements the action touched, as the accessibility tree names them.
+    pub targets: Vec<String>,
+}
+
+impl StepRecord {
+    /// A record with no grounding details.
+    pub fn new(step: u32, thought: String, action: Action, decision: &str, result: &str) -> Self {
+        StepRecord {
+            step,
+            thought,
+            action,
+            decision: decision.to_string(),
+            result: result.to_string(),
+            resolved: None,
+            targets: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -211,6 +237,8 @@ impl Agent<'_> {
                 risk: String::new(),
                 decision: "error".into(),
                 result: err.to_string(),
+                resolved: None,
+                targets: Vec::new(),
             };
             if let Err(e) = log.record(&entry) {
                 eprintln!("glide: audit log write failed: {e}");
@@ -228,6 +256,8 @@ impl Agent<'_> {
                 risk: risk.to_string(),
                 decision: rec.decision.clone(),
                 result: rec.result.clone(),
+                resolved: rec.resolved.clone(),
+                targets: rec.targets.clone(),
             };
             if let Err(e) = log.record(&entry) {
                 eprintln!("glide: audit log write failed: {e}");
@@ -257,7 +287,13 @@ impl Agent<'_> {
                 Err(e) => return Err(self.fail(step, EngineError::Capture(e.to_string()))),
             };
             let tree = self.snapshot(&mut a11y_warned);
-            let elements = tree.as_ref().map(|t| {
+            let targets_ok = element_targets_allowed(
+                self.options.wayland_session,
+                self.input.input_space().is_some(),
+            );
+            // Where positions can't be trusted the list is not shown at all:
+            // the tree is only used to check what a point lands on.
+            let elements = tree.as_ref().filter(|_| targets_ok).map(|t| {
                 let lines = element_lines(t, &map, self.options.max_elements);
                 ElementList {
                     app: t.app.clone(),
@@ -276,37 +312,29 @@ impl Agent<'_> {
 
             if let Action::Done { summary } = &action {
                 let summary = summary.clone();
-                self.report(
-                    StepRecord {
-                        step,
-                        thought,
-                        action,
-                        decision: "done".into(),
-                        result: "ok".into(),
-                    },
-                    "safe",
-                );
+                self.report(StepRecord::new(step, thought, action, "done", "ok"), "safe");
                 return Ok(Outcome::Done(summary));
             }
 
             // Element targets become points from this step's snapshot, and
             // every point is matched to the element under it, before the
             // policy runs: it sees the element's real name and the click.
-            let (resolved, touched) = match resolve_targets(&action, tree.as_ref(), &map) {
-                Ok(r) => r,
-                Err(e) => {
-                    let rec = StepRecord {
-                        step,
-                        thought,
-                        action,
-                        decision: "not executed".into(),
-                        result: format!("error: {e}"),
-                    };
-                    history.push(rec.clone());
-                    self.report(rec, "unresolved target");
-                    continue;
-                }
-            };
+            let (resolved, touched) =
+                match resolve_targets(&action, tree.as_ref(), &map, targets_ok) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let rec = StepRecord::new(
+                            step,
+                            thought,
+                            action,
+                            "not executed",
+                            &format!("error: {e}"),
+                        );
+                        history.push(rec.clone());
+                        self.report(rec, "unresolved target");
+                        continue;
+                    }
+                };
             let note = target_note(&touched);
             let risk = self.policy.classify(&format!("{thought}{note}"), &resolved);
             let (decision, execute) = match &risk {
@@ -315,11 +343,7 @@ impl Agent<'_> {
                 Risk::Confirm(r) => {
                     let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
                     let said = sanitize(&thought, 200);
-                    let target = if touched.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n   target (accessibility tree): {}", describe(&touched))
-                    };
+                    let target = confirm_target_line(&touched, targets_ok);
                     if self.confirmer.confirm(&format!(
                         "{r}\n   action: {json}{target}\n   model says: {said}"
                     )) {
@@ -337,25 +361,20 @@ impl Agent<'_> {
                     Risk::Deny(r) => format!("deny: {r}"),
                 };
                 self.report(
-                    StepRecord {
-                        step,
-                        thought,
-                        action,
-                        decision: "cancelled by user".into(),
-                        result: "not executed".into(),
-                    },
+                    StepRecord::new(step, thought, action, "cancelled by user", "not executed"),
                     &risk_label,
                 );
                 return Ok(Outcome::Cancelled);
             }
 
+            let mapped = map_action(&resolved, &map);
             let result = if !execute {
                 "not executed".to_string()
             } else if let Action::Wait { ms } = action {
                 self.sleep_cancellable(ms).await;
                 "ok".to_string()
             } else {
-                match self.input.perform(&map_action(&resolved, &map)) {
+                match self.input.perform(&mapped) {
                     Ok(()) => "ok".to_string(),
                     Err(e) => format!("error: {e}"),
                 }
@@ -366,12 +385,23 @@ impl Agent<'_> {
                 Risk::Confirm(r) => format!("confirm: {r}"),
                 Risk::Deny(r) => format!("deny: {r}"),
             };
+            let has_target = matches!(
+                action,
+                Action::Click { .. }
+                    | Action::Drag { .. }
+                    | Action::Scroll {
+                        target: Some(_),
+                        ..
+                    }
+            );
             let rec = StepRecord {
                 step,
                 thought,
                 action,
                 decision,
                 result,
+                resolved: has_target.then_some(mapped),
+                targets: audit_targets(&touched),
             };
             history.push(rec.clone());
             self.report(rec, &risk_label);

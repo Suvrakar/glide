@@ -45,11 +45,37 @@ pub fn element_lines(tree: &ElementTree, map: &ShotMap, max: usize) -> Vec<Strin
         .collect()
 }
 
+/// Error for an element target where element positions can't be trusted.
+pub const ELEMENTS_DISABLED: &str = "element targets are disabled here (on Wayland the accessibility tree's positions are not reliable); use a point target";
+
+/// Most chars of an element name the safety policy reads.
+pub const POLICY_NAME_CHARS: usize = 1024;
+/// Interactive ancestors of the element under a point that the policy also reads.
+pub const MAX_ANCESTORS: usize = 2;
+
+/// Whether `glide` runs in a Wayland session, from `WAYLAND_DISPLAY` and
+/// `XDG_SESSION_TYPE`.
+pub fn wayland_session(wayland_display: Option<&str>, session_type: Option<&str>) -> bool {
+    wayland_display.is_some_and(|d| !d.trim().is_empty())
+        || session_type.is_some_and(|t| t.eq_ignore_ascii_case("wayland"))
+}
+
+/// Whether element targets may be offered and executed. On Wayland, AT-SPI
+/// positions are often window-relative, and a driver with its own input
+/// space (the portal) does not work in global screen pixels, so a click on an
+/// element's reported center could land somewhere other than the element the
+/// policy approved.
+pub fn element_targets_allowed(wayland_session: bool, driver_has_input_space: bool) -> bool {
+    !wayland_session && !driver_has_input_space
+}
+
 /// An element an action touches, as the accessibility tree names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Touched {
     pub role: String,
     pub name: String,
+    /// Up to [`MAX_ANCESTORS`] interactive ancestors as (role, name), nearest first.
+    pub ancestors: Vec<(String, String)>,
 }
 
 impl Touched {
@@ -57,23 +83,41 @@ impl Touched {
         Touched {
             role: e.role.clone(),
             name: e.name.clone(),
+            ancestors: Vec::new(),
+        }
+    }
+
+    fn with_ancestors(e: &Element, tree: &ElementTree) -> Touched {
+        Touched {
+            ancestors: tree
+                .ancestors(e, MAX_ANCESTORS)
+                .into_iter()
+                .map(|a| (a.role.clone(), a.name.clone()))
+                .collect(),
+            ..Touched::of(e)
         }
     }
 }
 
 /// Resolves every element target of `action` to a point in screenshot pixels
-/// (the element's center, from `tree`), and looks up the element under every
-/// point target. Returns the point-only action and the elements touched, as
-/// the tree names them (not as the model named them).
+/// (the element's center, from `tree`), and looks up the element (and its
+/// interactive ancestors) under every point target. Returns the point-only
+/// action and the elements touched, as the tree names them (not as the model
+/// named them). With `allow_elements` false, element targets are an error.
 pub fn resolve_targets(
     action: &Action,
     tree: Option<&ElementTree>,
     map: &ShotMap,
+    allow_elements: bool,
 ) -> Result<(Action, Vec<Touched>), String> {
     let mut touched = Vec::new();
+    let shown = |s: &str| clean(s, NAME_CHARS);
     let mut conv = |t: &Target| -> Result<Target, String> {
         match t {
             Target::Element(r) => {
+                if !allow_elements {
+                    return Err(ELEMENTS_DISABLED.to_string());
+                }
                 let tree = tree.ok_or_else(|| NO_TREE.to_string())?;
                 let label = format!(
                     "{} \"{}\"",
@@ -81,7 +125,7 @@ pub fn resolve_targets(
                     clean(&r.name, NAME_CHARS)
                 );
                 let e = tree
-                    .resolve(r)
+                    .resolve_by(r, &shown)
                     .map_err(|err| format!("element {label} not found: {err}"))?;
                 let p = map
                     .from_screen(e.bounds.center())
@@ -90,8 +134,10 @@ pub fn resolve_targets(
                 Ok(Target::Point(p))
             }
             Target::Point(p) => {
-                if let Some(e) = tree.and_then(|t| t.element_at(map.to_screen(*p))) {
-                    touched.push(Touched::of(e));
+                if let Some(tree) = tree {
+                    if let Some(e) = tree.element_at(map.to_screen(*p)) {
+                        touched.push(Touched::with_ancestors(e, tree));
+                    }
                 }
                 Ok(Target::Point(*p))
             }
@@ -121,28 +167,66 @@ pub fn resolve_targets(
     Ok((resolved, touched))
 }
 
-/// Text appended to the thought/intent before classification:
-/// `""`, or ` [target: push button "Delete account"]`.
+fn label(role: &str, name: &str, name_chars: usize) -> String {
+    format!(
+        "{} \"{}\"",
+        clean(role, ROLE_CHARS),
+        clean(name, name_chars)
+    )
+}
+
+fn describe_with(touched: &[Touched], name_chars: usize) -> Vec<String> {
+    touched
+        .iter()
+        .map(|t| {
+            let mut s = label(&t.role, &t.name, name_chars);
+            for (role, name) in &t.ancestors {
+                s.push_str(" inside ");
+                s.push_str(&label(role, name, name_chars));
+            }
+            s
+        })
+        .collect()
+}
+
+/// Text appended to the thought/intent before classification: `""`, or
+/// ` [target: push button "Delete account"]`. Names are sanitized but kept
+/// whole (up to [`POLICY_NAME_CHARS`]) so a risky word late in a long name
+/// still counts; ancestors are included.
 pub fn target_note(touched: &[Touched]) -> String {
     if touched.is_empty() {
         return String::new();
     }
-    format!(" [target: {}]", describe(touched))
+    format!(
+        " [target: {}]",
+        describe_with(touched, POLICY_NAME_CHARS).join("; ")
+    )
 }
 
-/// `push button "OK"; link "Help"` (sanitized), for notes and dialogs.
+/// One entry per touched element (full names), for the audit log.
+pub fn audit_targets(touched: &[Touched]) -> Vec<String> {
+    describe_with(touched, POLICY_NAME_CHARS)
+}
+
+/// `push button "OK" inside menu "File"; link "Help"`, shortened for display.
 pub fn describe(touched: &[Touched]) -> String {
-    touched
-        .iter()
-        .map(|t| {
-            format!(
-                "{} \"{}\"",
-                clean(&t.role, ROLE_CHARS),
-                clean(&t.name, NOTE_NAME_CHARS)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+    describe_with(touched, NOTE_NAME_CHARS).join("; ")
+}
+
+/// The confirmation line naming the touched elements, or `""`.
+pub fn confirm_target_line(touched: &[Touched], positions_trusted: bool) -> String {
+    if touched.is_empty() {
+        return String::new();
+    }
+    let caveat = if positions_trusted {
+        ""
+    } else {
+        "; position may be inaccurate"
+    };
+    format!(
+        "\n   target (element under the point, as reported by the app{caveat}): {}",
+        describe(touched)
+    )
 }
 
 #[cfg(test)]
@@ -223,13 +307,14 @@ mod tests {
     fn element_target_resolves_to_shot_space_center() {
         let t = tree();
         let (a, touched) =
-            resolve_targets(&click(el("push button", "save")), Some(&t), &map()).unwrap();
+            resolve_targets(&click(el("push button", "save")), Some(&t), &map(), true).unwrap();
         assert_eq!(a, click(Target::Point(Point { x: 100, y: 65 })));
         assert_eq!(
             touched,
             vec![Touched {
                 role: "push button".into(),
-                name: "Save".into()
+                name: "Save".into(),
+                ancestors: vec![],
             }]
         );
     }
@@ -238,12 +323,12 @@ mod tests {
     fn point_target_picks_up_the_element_under_it() {
         let t = tree();
         let p = Target::Point(Point { x: 550, y: 515 });
-        let (a, touched) = resolve_targets(&click(p.clone()), Some(&t), &map()).unwrap();
+        let (a, touched) = resolve_targets(&click(p.clone()), Some(&t), &map(), true).unwrap();
         assert_eq!(a, click(p));
         assert_eq!(touched.len(), 1);
         assert!(touched[0].name.starts_with("Delete account"));
         let empty = Target::Point(Point { x: 1200, y: 10 });
-        assert!(resolve_targets(&click(empty), Some(&t), &map())
+        assert!(resolve_targets(&click(empty), Some(&t), &map(), true)
             .unwrap()
             .1
             .is_empty());
@@ -256,7 +341,7 @@ mod tests {
             from: el("", "Save"),
             to: Target::Point(Point { x: 550, y: 515 }),
         };
-        let (a, touched) = resolve_targets(&d, Some(&t), &map()).unwrap();
+        let (a, touched) = resolve_targets(&d, Some(&t), &map(), true).unwrap();
         assert_eq!(
             a,
             Action::Drag {
@@ -270,7 +355,7 @@ mod tests {
             dx: 0,
             dy: 3,
         };
-        let (a, _) = resolve_targets(&s, Some(&t), &map()).unwrap();
+        let (a, _) = resolve_targets(&s, Some(&t), &map(), true).unwrap();
         assert!(matches!(
             a,
             Action::Scroll {
@@ -283,13 +368,16 @@ mod tests {
     #[test]
     fn unresolvable_targets_are_errors() {
         let t = tree();
-        let e = resolve_targets(&click(el("push button", "Nope")), Some(&t), &map()).unwrap_err();
+        let e =
+            resolve_targets(&click(el("push button", "Nope")), Some(&t), &map(), true).unwrap_err();
         assert!(e.contains("not found"), "{e}");
-        let e = resolve_targets(&click(el("push button", "Hidden")), Some(&t), &map()).unwrap_err();
+        let e = resolve_targets(&click(el("push button", "Hidden")), Some(&t), &map(), true)
+            .unwrap_err();
         assert!(e.contains("outside the screenshot"), "{e}");
-        let e = resolve_targets(&click(el("push button", "Save")), None, &map()).unwrap_err();
+        let e = resolve_targets(&click(el("push button", "Save")), None, &map(), true).unwrap_err();
         assert_eq!(e, NO_TREE);
-        let e = resolve_targets(&click(el("x", "\u{1b}[2Jevil")), Some(&t), &map()).unwrap_err();
+        let e =
+            resolve_targets(&click(el("x", "\u{1b}[2Jevil")), Some(&t), &map(), true).unwrap_err();
         assert!(!e.contains('\u{1b}'), "{e:?}");
     }
 
@@ -297,24 +385,142 @@ mod tests {
     fn non_target_actions_pass_through() {
         let a = Action::Type { text: "hi".into() };
         assert_eq!(
-            resolve_targets(&a, Some(&tree()), &map()).unwrap(),
+            resolve_targets(&a, Some(&tree()), &map(), true).unwrap(),
             (a.clone(), vec![])
         );
-        assert_eq!(resolve_targets(&a, None, &map()).unwrap(), (a, vec![]));
+        assert_eq!(
+            resolve_targets(&a, None, &map(), true).unwrap(),
+            (a, vec![])
+        );
+    }
+
+    fn touched(role: &str, name: &str) -> Touched {
+        Touched {
+            role: role.into(),
+            name: name.into(),
+            ancestors: vec![],
+        }
     }
 
     #[test]
     fn note_names_the_elements() {
         assert_eq!(target_note(&[]), "");
-        let t = [Touched {
-            role: "push button".into(),
-            name: "Delete \"all\"\n".into(),
-        }];
+        let t = [touched("push button", "Delete \"all\"\n")];
         assert_eq!(target_note(&t), " [target: push button \"Delete 'all' \"]");
-        let long = [Touched {
-            role: "link".into(),
-            name: "x".repeat(500),
-        }];
-        assert!(target_note(&long).len() < 120);
+        // Display is short; the policy note keeps the name (up to 1 KB).
+        let long = [touched("link", &"x".repeat(5000))];
+        assert!(describe(&long).len() < 120);
+        let note = target_note(&long);
+        assert!(note.len() > 1000 && note.len() < 1100, "{}", note.len());
+    }
+
+    #[test]
+    fn policy_sees_a_risky_word_late_in_a_long_name() {
+        use glide_safety::{Policy, Risk};
+        let name = format!("{} and delete everything", "Settings ".repeat(15));
+        assert!(name.find("delete").unwrap() > 80);
+        let note = target_note(&[touched("push button", &name)]);
+        let c = click(Target::Point(Point { x: 1, y: 1 }));
+        assert!(matches!(
+            Policy::default().classify(&format!("click it{note}"), &c),
+            Risk::Confirm(_)
+        ));
+        // ...which the shortened display form would have missed.
+        assert!(!describe(&[touched("push button", &name)]).contains("delete"));
+    }
+
+    #[test]
+    fn icon_inside_a_risky_menu_item_needs_confirmation() {
+        use glide_safety::{Policy, Risk};
+        let t = ElementTree {
+            app: "Files".into(),
+            elements: vec![
+                element("menu", "Edit", r(0, 0, 400, 400), &[0]),
+                element("menu item", "Delete", r(0, 40, 400, 40), &[0, 3]),
+                element("push button", "", r(4, 44, 30, 30), &[0, 3, 0]),
+            ],
+            truncated: false,
+        };
+        // Shot (10,30) is screen (20,60): inside the unnamed icon button.
+        let c = click(Target::Point(Point { x: 10, y: 30 }));
+        let (_, touched) = resolve_targets(&c, Some(&t), &map(), true).unwrap();
+        assert_eq!(touched.len(), 1);
+        assert_eq!(touched[0].name, "");
+        let note = target_note(&touched);
+        assert_eq!(
+            note,
+            " [target: push button \"\" inside menu item \"Delete\" inside menu \"Edit\"]"
+        );
+        assert!(matches!(
+            Policy::default().classify(&format!("click the icon{note}"), &c),
+            Risk::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn element_names_match_in_their_displayed_form() {
+        let long = format!("Download the {} report", "quarterly ".repeat(8));
+        assert!(long.chars().count() > NAME_CHARS);
+        let t = ElementTree {
+            app: "a".into(),
+            elements: vec![
+                element("push button", &long, r(100, 100, 200, 60), &[0]),
+                element("link", "Open \"Docs\"", r(400, 100, 200, 60), &[1]),
+            ],
+            truncated: false,
+        };
+        // The model copies the names from the list it was shown.
+        let lines = element_lines(&t, &map(), 60);
+        let shown = |i: usize| {
+            let l = &lines[i];
+            let a = l.find('"').unwrap();
+            let b = l.rfind('"').unwrap();
+            l[a + 1..b].to_string()
+        };
+        for (i, role) in [(0, "push button"), (1, "link")] {
+            let (_, touched) =
+                resolve_targets(&click(el(role, &shown(i))), Some(&t), &map(), true).unwrap();
+            // The policy gets the real name, not the displayed one.
+            assert_eq!(touched[0].name, t.elements[i].name);
+        }
+    }
+
+    #[test]
+    fn wayland_disables_element_targets() {
+        assert!(wayland_session(Some("wayland-0"), None));
+        assert!(wayland_session(None, Some("wayland")));
+        assert!(!wayland_session(Some(""), Some("x11")));
+        assert!(!wayland_session(None, None));
+        assert!(element_targets_allowed(false, false));
+        assert!(!element_targets_allowed(true, false));
+        assert!(!element_targets_allowed(false, true));
+        let e = resolve_targets(
+            &click(el("push button", "Save")),
+            Some(&tree()),
+            &map(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(e, ELEMENTS_DISABLED);
+        // Points still pick up the element under them (stricter only).
+        let p = click(Target::Point(Point { x: 550, y: 515 }));
+        assert_eq!(
+            resolve_targets(&p, Some(&tree()), &map(), false)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn confirm_line_labels_the_source() {
+        assert_eq!(confirm_target_line(&[], true), "");
+        let t = [touched("push button", "Delete account")];
+        assert_eq!(
+            confirm_target_line(&t, true),
+            "\n   target (element under the point, as reported by the app): push button \"Delete account\""
+        );
+        assert!(confirm_target_line(&t, false).contains("; position may be inaccurate)"));
     }
 }

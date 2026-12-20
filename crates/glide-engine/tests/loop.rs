@@ -52,6 +52,7 @@ struct Harness {
     steps: Vec<StepRecord>,
     retry_backoff_ms: u64,
     a11y: Option<FakeProvider>,
+    wayland: bool,
 }
 
 impl Harness {
@@ -65,6 +66,7 @@ impl Harness {
             steps: vec![],
             retry_backoff_ms: 0,
             a11y: None,
+            wayland: false,
         }
     }
 
@@ -100,6 +102,7 @@ impl Harness {
             options: AgentOptions {
                 max_steps,
                 retry_backoff_ms: self.retry_backoff_ms,
+                wayland_session: self.wayland,
                 ..AgentOptions::default()
             },
             on_step: &mut on_step,
@@ -582,7 +585,7 @@ async fn point_click_on_risky_element_needs_confirmation() {
     let q = &h.confirmer.asked[0];
     assert!(q.starts_with("mentions \"delete\""), "{q}");
     assert!(
-        q.contains("target (accessibility tree): push button \"Delete account\""),
+        q.contains("target (element under the point, as reported by the app): push button \"Delete account\""),
         "{q}"
     );
     assert_eq!(h.steps[0].decision, "declined by user");
@@ -692,4 +695,71 @@ async fn failing_provider_falls_back_to_screenshots() {
     assert_eq!(h.a11y.as_ref().unwrap().calls(), 3);
     let reqs = model.requests.lock().unwrap();
     assert!(!first_text(&reqs[0]).contains("Interactive elements"));
+}
+
+#[tokio::test]
+async fn wayland_offers_no_element_targets_and_rejects_them() {
+    let model = Scripted::new(&[CLICK_SAVE, CLICK, DONE]);
+    let mut h = Harness::new(vec![false]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.wayland = true;
+    h.run(&model, 10).await.unwrap();
+    // Element target: not executed, error fed back.
+    assert_eq!(h.steps[0].decision, "not executed");
+    assert_eq!(
+        h.steps[0].result,
+        format!("error: {}", glide_engine::ELEMENTS_DISABLED)
+    );
+    // Point click is still checked against the element under it, with a caveat.
+    assert!(h.input.performed.is_empty());
+    assert_eq!(h.confirmer.asked.len(), 1);
+    assert!(
+        h.confirmer.asked[0].contains("as reported by the app; position may be inaccurate)"),
+        "{}",
+        h.confirmer.asked[0]
+    );
+    let reqs = model.requests.lock().unwrap();
+    for r in reqs.iter() {
+        assert!(!first_text(r).contains("Interactive elements"));
+        assert!(!r.system.contains("\"kind\": \"element\""));
+    }
+}
+
+#[tokio::test]
+async fn driver_input_space_disables_element_targets() {
+    let model = Scripted::new(&[CLICK_SAVE, DONE]);
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    let mut driver = SpaceDriver {
+        inner: RecordingDriver::new(),
+    };
+    h.run_with(&model, 10, Some(&mut driver), None)
+        .await
+        .unwrap();
+    assert!(driver.inner.performed.is_empty());
+    assert_eq!(
+        h.steps[0].result,
+        format!("error: {}", glide_engine::ELEMENTS_DISABLED)
+    );
+    let reqs = model.requests.lock().unwrap();
+    assert!(!reqs[0].system.contains("\"kind\": \"element\""));
+}
+
+#[tokio::test]
+async fn audit_records_resolved_point_and_touched_elements() {
+    let dir = std::env::temp_dir().join(format!("glide-audit-a11y-{}", std::process::id()));
+    let mut log = AuditLog::create(&dir).unwrap();
+    let model = Scripted::new(&[CLICK_SAVE, CLICK, DONE]);
+    let mut h = Harness::new(vec![true]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run_with(&model, 10, None, Some(&mut log)).await.unwrap();
+    let lines = audit_lines(&dir, &log);
+    assert_eq!(lines[0]["action"]["target"]["kind"], "element");
+    assert_eq!(lines[0]["resolved"]["target"]["kind"], "point");
+    assert_eq!(lines[0]["resolved"]["target"]["x"], 200);
+    assert_eq!(lines[0]["resolved"]["target"]["y"], 130);
+    assert_eq!(lines[0]["targets"][0], "push button \"Save\"");
+    assert_eq!(lines[1]["resolved"]["target"]["x"], 1280);
+    assert_eq!(lines[1]["targets"][0], "push button \"Delete account\"");
+    assert!(lines[2].get("resolved").is_none(), "{}", lines[2]);
 }

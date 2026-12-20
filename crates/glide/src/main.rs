@@ -160,8 +160,14 @@ async fn run_mcp(
             a11y: open_a11y(no_a11y),
         })
     };
-    let worker = WorkerHandle::spawn(WorkerConfig { max_actions }, make)
-        .context("starting desktop worker")?;
+    let worker = WorkerHandle::spawn(
+        WorkerConfig {
+            max_actions,
+            wayland_session: is_wayland_session(),
+        },
+        make,
+    )
+    .context("starting desktop worker")?;
     eprintln!("glide: MCP server on stdio (max {max_actions} actions)");
     let mut server = GlideServer::new(worker);
     if let Some(n) = max_side {
@@ -278,6 +284,7 @@ async fn run_do(
         cancel,
         options: AgentOptions {
             max_steps: effective_max_steps(dry_run, max_steps, cfg.safety.max_steps),
+            wayland_session: is_wayland_session(),
             ..AgentOptions::default()
         },
         on_step: &mut on_step,
@@ -297,6 +304,14 @@ async fn run_do(
             130
         }
     })
+}
+
+/// Whether this is a Wayland session (accessibility positions untrusted).
+fn is_wayland_session() -> bool {
+    glide_engine::wayland_session(
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+    )
 }
 
 /// The platform's accessibility provider unless disabled, with a stderr note.
@@ -383,6 +398,8 @@ mod tests {
             },
             decision: "allowed".into(),
             result: "ok".into(),
+            resolved: None,
+            targets: vec![],
         };
         let line = step_line(&r);
         assert!(!line.contains('\x1b'), "{line:?}");
@@ -398,6 +415,8 @@ mod tests {
             action: Action::Wait { ms: 1 },
             decision: "allowed".into(),
             result: "ok".into(),
+            resolved: None,
+            targets: vec![],
         };
         assert!(!step_line(&r).contains(&"x".repeat(301)));
     }

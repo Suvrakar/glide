@@ -95,16 +95,22 @@ where
     let rec = Arc::new(Mutex::new(Vec::new()));
     let conf = Arc::new(Mutex::new(ScriptedConfirmer::new(answers)));
     let (r, c) = (rec.clone(), conf.clone());
-    let h = WorkerHandle::spawn(WorkerConfig { max_actions }, move || {
-        Ok(Desktop {
-            capturer: capturer(),
-            input: Box::new(SharedDriver(r)),
-            policy: Policy::default(),
-            confirmer: Box::new(SharedConfirmer(c)),
-            audit: None,
-            a11y: tree.map(|t| Box::new(FakeProvider::new(t)) as Box<dyn A11yProvider>),
-        })
-    })
+    let h = WorkerHandle::spawn(
+        WorkerConfig {
+            max_actions,
+            wayland_session: false,
+        },
+        move || {
+            Ok(Desktop {
+                capturer: capturer(),
+                input: Box::new(SharedDriver(r)),
+                policy: Policy::default(),
+                confirmer: Box::new(SharedConfirmer(c)),
+                audit: None,
+                a11y: tree.map(|t| Box::new(FakeProvider::new(t)) as Box<dyn A11yProvider>),
+            })
+        },
+    )
     .unwrap();
     (h, rec, conf)
 }
