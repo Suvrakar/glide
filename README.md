@@ -327,11 +327,11 @@ preset = "offline"
 
 What offline mode guarantees:
 - The only model allowed is Ollama at a loopback address (`localhost`, `127.0.0.0/8`, `[::1]`). A cloud provider or any other address (a LAN IP, `0.0.0.0`, `localhost.evil.com`, `http://localhost@evil.com`) is an error. Glide never silently rewrites your settings.
-- The model's HTTP client ignores `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, never follows redirects, and resolves `localhost` to 127.0.0.1 without a DNS lookup.
+- The model's HTTP client ignores `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, never follows redirects, and resolves `localhost` to 127.0.0.1 and ::1 without a DNS lookup.
 - Speech-to-text is local, and `glide listen --offline` never downloads: a missing model is an error telling you to run `glide voice download-model base` while online.
 - All of this is checked before any screen-capture backend, portal dialog or microphone is opened. `glide run --offline` applies the same rules to healing.
 
-What it doesn't cover: other software on your machine; the one-time `glide voice download-model`, which is explicitly online; an Ollama you've configured to forward requests to the cloud. Ollama on another machine on your LAN isn't "offline"; use an SSH tunnel (`ssh -L 11434:localhost:11434 host`) so it's reachable on localhost. If your Ollama listens only on IPv6, set `base_url = "http://[::1]:11434/v1"`.
+What it doesn't cover: other software on your machine; the one-time `glide voice download-model`, which is explicitly online; an Ollama you've configured to forward requests to the cloud. Ollama on another machine on your LAN isn't "offline"; use an SSH tunnel (`ssh -L 11434:localhost:11434 host`) so it's reachable on localhost.
 
 Setup: install [Ollama](https://ollama.com) and `ollama pull qwen2.5vl:7b`.
 

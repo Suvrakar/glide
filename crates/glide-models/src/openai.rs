@@ -29,7 +29,7 @@ impl OpenAiCompat {
 impl OpenAiCompat {
     /// Offline-safe client: rejects a non-loopback `base_url` (`ModelError::Config`),
     /// ignores HTTP(S)_PROXY/ALL_PROXY, never follows redirects, resolves
-    /// `localhost` to 127.0.0.1 without DNS, 300 s timeout.
+    /// `localhost` to 127.0.0.1 and ::1 without DNS, 300 s timeout.
     pub fn local(
         base_url: impl Into<String>,
         api_key: Option<String>,
@@ -220,6 +220,47 @@ mod tests {
         let port = server.address().port();
         let p = OpenAiCompat::local(format!("http://localhost:{port}/v1"), None, "m").unwrap();
         assert_eq!(p.complete(&req()).await.unwrap(), "ok");
+    }
+
+    /// One-shot HTTP server on [::1] answering a chat completion; None if
+    /// this machine has no IPv6 loopback.
+    fn ipv6_only_server() -> Option<u16> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("[::1]:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut len = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let reply = r#"{"choices":[{"message":{"content":"ok6"}}]}"#;
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        });
+        Some(port)
+    }
+
+    #[tokio::test]
+    async fn local_localhost_also_reaches_ipv6_loopback() {
+        let Some(port) = ipv6_only_server() else {
+            eprintln!("no IPv6 loopback; skipping");
+            return;
+        };
+        let p = OpenAiCompat::local(format!("http://localhost:{port}/v1"), None, "m").unwrap();
+        assert_eq!(p.complete(&req()).await.unwrap(), "ok6");
     }
 
     #[tokio::test]

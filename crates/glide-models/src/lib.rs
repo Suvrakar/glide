@@ -135,7 +135,7 @@ pub fn is_loopback_url(url: &str) -> bool {
 }
 
 /// Client for a local endpoint only: no proxies (HTTP(S)_PROXY/ALL_PROXY are
-/// ignored), no redirects, `localhost` pinned to 127.0.0.1 (no DNS lookup),
+/// ignored), no redirects, `localhost` pinned to 127.0.0.1 and ::1 (no DNS lookup),
 /// 300 s timeout. Refuses a non-loopback `base_url`.
 pub(crate) fn local_http_client(base_url: &str) -> Result<reqwest::Client, ModelError> {
     if !is_loopback_url(base_url) {
@@ -146,7 +146,13 @@ pub(crate) fn local_http_client(base_url: &str) -> Result<reqwest::Client, Model
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve("localhost", std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .resolve_to_addrs(
+            "localhost",
+            &[
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            ],
+        )
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| ModelError::Config(e.to_string()))
