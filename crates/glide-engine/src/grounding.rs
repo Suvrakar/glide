@@ -69,6 +69,25 @@ pub fn element_targets_allowed(wayland_session: bool, driver_has_input_space: bo
     !wayland_session && !driver_has_input_space
 }
 
+/// Like [`element_lines`] but without positions or paths, for where
+/// positions can't be trusted: `[id] role "name"`.
+pub fn element_names(tree: &ElementTree, max: usize) -> Vec<String> {
+    tree.elements
+        .iter()
+        .take(max)
+        .enumerate()
+        .map(|(i, e)| {
+            format!(
+                "[{}] {} \"{}\"{}",
+                i + 1,
+                clean(&e.role, ROLE_CHARS),
+                clean(&e.name, NAME_CHARS),
+                if e.enabled { "" } else { " (disabled)" }
+            )
+        })
+        .collect()
+}
+
 /// An element an action touches, as the accessibility tree names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Touched {
@@ -130,7 +149,7 @@ pub fn resolve_targets(
                 let p = map
                     .from_screen(e.bounds.center())
                     .ok_or_else(|| format!("element {label} is outside the screenshot"))?;
-                touched.push(Touched::of(e));
+                touched.push(Touched::with_ancestors(e, tree));
                 Ok(Target::Point(p))
             }
             Target::Point(p) => {
@@ -455,6 +474,43 @@ mod tests {
             Policy::default().classify(&format!("click the icon{note}"), &c),
             Risk::Confirm(_)
         ));
+    }
+
+    #[test]
+    fn element_target_includes_ancestors() {
+        use glide_safety::{Policy, Risk};
+        let t = ElementTree {
+            app: "Files".into(),
+            elements: vec![
+                element("menu", "Edit", r(0, 0, 400, 400), &[0]),
+                element("menu item", "Delete", r(0, 40, 400, 40), &[0, 3]),
+                element("push button", "", r(4, 44, 30, 30), &[0, 3, 0]),
+            ],
+            truncated: false,
+        };
+        let target = Target::Element(ElementRef {
+            role: "push button".into(),
+            name: String::new(),
+            path: vec![0, 3, 0],
+        });
+        let (resolved, touched) = resolve_targets(&click(target), Some(&t), &map(), true).unwrap();
+        let note = target_note(&touched);
+        assert!(note.contains("inside menu item \"Delete\""), "{note}");
+        assert!(matches!(
+            Policy::default().classify(&format!("click the icon{note}"), &resolved),
+            Risk::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn names_only_list_has_no_positions() {
+        let lines = element_names(&tree(), 60);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "[1] push button \"Save\"");
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains(" at (") && !l.contains("path=")));
+        assert!(lines[3].ends_with("(disabled)"));
     }
 
     #[test]
