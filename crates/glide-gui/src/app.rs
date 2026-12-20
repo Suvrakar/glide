@@ -3,8 +3,8 @@
 use crate::confirm::ConfirmPrompt;
 use crate::host::{Host, ProviderKind, Settings};
 use crate::run::{
-    effective_max_steps, start_skill, start_task, Notify, Phase, RunState, SkillRequest,
-    TaskRequest, WindowCmd, WorkerOptions,
+    controls_enabled, effective_max_steps, start_skill, start_task, stop_enabled, Notify, Phase,
+    RunState, SkillRequest, TaskRequest, WindowCmd, WorkerOptions,
 };
 use crate::settings::{SettingsForm, MAX_STEPS_LIMIT};
 use crate::skills::{build_args, discover, initial_values, SkillEntry};
@@ -12,11 +12,17 @@ use eframe::egui;
 use glide_capture::Frame;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Allow can't be clicked until the question has been on screen this long.
 pub const ALLOW_DELAY: Duration = Duration::from_millis(600);
+
+/// Where the Allow button was drawn last frame (egui temp data; for tests).
+pub const ALLOW_RECT_ID: &str = "glide-allow-rect";
+
+/// Run threads to join after the window closes.
+pub type ExitSlot = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -37,7 +43,9 @@ pub struct GlideApp {
     max_steps: u32,
     start_error: Option<String>,
     run: RunState,
-    shot_tex: Option<(*const Frame, egui::TextureHandle)>,
+    /// The thumbnail texture and the `RunState::shot_seq` it shows.
+    shot_tex: Option<(u64, egui::TextureHandle)>,
+    exit: ExitSlot,
     // Skills
     skills: Vec<SkillEntry>,
     selected: Option<usize>,
@@ -50,7 +58,7 @@ pub struct GlideApp {
 }
 
 impl GlideApp {
-    pub fn new(ctx: &egui::Context, host: Arc<dyn Host>) -> GlideApp {
+    pub fn new(ctx: &egui::Context, host: Arc<dyn Host>, exit: ExitSlot) -> GlideApp {
         let repaint = ctx.clone();
         let notify: Notify = Arc::new(move || repaint.request_repaint());
         let settings = host.settings();
@@ -68,6 +76,7 @@ impl GlideApp {
             start_error: None,
             run: RunState::default(),
             shot_tex: None,
+            exit,
             skills,
             selected: None,
             param_values: BTreeMap::new(),
@@ -81,12 +90,13 @@ impl GlideApp {
     fn window(&self, ctx: &egui::Context, cmd: WindowCmd) {
         match cmd {
             WindowCmd::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-            WindowCmd::Restore => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // Never Focus: focus stays where the desktop put it.
+            WindowCmd::Restore => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false)),
+            WindowCmd::Attention => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Critical,
                 ));
+                crate::notify::approval_needed();
             }
         }
     }
@@ -184,20 +194,26 @@ impl GlideApp {
     }
 
     fn run_controls(&mut self, ui: &mut egui::Ui, start: impl FnOnce(&mut GlideApp)) {
+        if ui
+            .add_enabled(
+                controls_enabled(self.run.phase),
+                egui::Button::new("▶ Go").min_size([80.0, 28.0].into()),
+            )
+            .clicked()
+        {
+            start(self);
+        }
+        if let Some(e) = &self.start_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+    }
+
+    /// The one control that works during a run (everything else is locked).
+    fn run_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let active = self.run.is_active();
             if ui
                 .add_enabled(
-                    !active,
-                    egui::Button::new("▶ Go").min_size([80.0, 28.0].into()),
-                )
-                .clicked()
-            {
-                start(self);
-            }
-            if ui
-                .add_enabled(
-                    active && self.run.phase != Phase::Stopping,
+                    stop_enabled(self.run.phase),
                     egui::Button::new("■ Stop").min_size([80.0, 28.0].into()),
                 )
                 .clicked()
@@ -207,7 +223,7 @@ impl GlideApp {
             match self.run.phase {
                 Phase::Running => {
                     ui.spinner();
-                    ui.label("running…");
+                    ui.label("running… (the rest of Glide is locked until it ends)");
                 }
                 Phase::Confirming => {
                     ui.label("waiting for your answer…");
@@ -219,9 +235,6 @@ impl GlideApp {
                 Phase::Idle | Phase::Finished => {}
             }
         });
-        if let Some(e) = &self.start_error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
-        }
     }
 
     fn do_tab(&mut self, ui: &mut egui::Ui) {
@@ -254,7 +267,7 @@ impl GlideApp {
         if self.dry_run {
             ui.weak("Dry run: screenshots are still sent to the model.");
         } else {
-            ui.weak("Glide minimizes its window while it works and comes back to ask about risky steps.");
+            ui.weak("While it works Glide is locked (only Stop works) and gets out of the way where the desktop allows; it asks for your attention for risky steps.");
         }
         self.run_controls(ui, GlideApp::start_task);
         ui.separator();
@@ -297,7 +310,7 @@ impl GlideApp {
     }
 
     fn thumbnail(&mut self, ui: &mut egui::Ui, frame: &Arc<Frame>, point: Option<(i32, i32)>) {
-        let key = Arc::as_ptr(frame);
+        let key = self.run.shot_seq;
         if self.shot_tex.as_ref().map(|(k, _)| *k) != Some(key) {
             let img = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
@@ -337,7 +350,9 @@ impl GlideApp {
             }
         });
         for d in self.host.skill_dirs() {
-            ui.weak(d.display().to_string());
+            let d = std::path::absolute(&d).unwrap_or(d);
+            let note = if d.is_dir() { "" } else { "  (not found)" };
+            ui.weak(format!("{}{note}", d.display()));
         }
         ui.separator();
         if self.skills.is_empty() {
@@ -569,7 +584,7 @@ pub fn confirm_modal(ctx: &egui::Context, question: &str, shown_at: Instant) -> 
         if !prompt.untrusted.is_empty() {
             ui.add_space(6.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.weak("Text from the model or skill file (untrusted):");
+                ui.weak("Text from the model, skill file or app (untrusted):");
                 for u in &prompt.untrusted {
                     ui.weak(u);
                 }
@@ -588,6 +603,8 @@ pub fn confirm_modal(ctx: &egui::Context, question: &str, shown_at: Instant) -> 
                 ready,
                 egui::Button::new(egui::RichText::new("Allow").size(18.0)).min_size(big),
             );
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new(ALLOW_RECT_ID), allow.rect));
             if allow.clicked_by(egui::PointerButton::Primary) {
                 answer = Some(true);
             }
@@ -602,7 +619,8 @@ pub fn confirm_modal(ctx: &egui::Context, question: &str, shown_at: Instant) -> 
 
 impl eframe::App for GlideApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for cmd in self.run.poll() {
+        let minimized = ctx.input(|i| i.viewport().minimized);
+        for cmd in self.run.poll(minimized) {
             self.window(ctx, cmd);
         }
         if let Some(rx) = &self.testing {
@@ -619,27 +637,42 @@ impl eframe::App for GlideApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("tabs").show(ui, |ui| self.header(ui));
+        // While a question is open no key reaches any widget; Enter/Escape deny.
+        if self.run.pending().is_some() && ui.ctx().input_mut(take_modal_keys) {
+            self.run.answer(false);
+        }
+        let unlocked = controls_enabled(self.run.phase);
+        egui::Panel::top("tabs").show(ui, |ui| {
+            ui.add_enabled_ui(unlocked, |ui| self.header(ui));
+        });
+        if !unlocked {
+            egui::Panel::top("run-bar").show(ui, |ui| self.run_bar(ui));
+        }
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("page")
-                .show(ui, |ui| match self.tab {
+            egui::ScrollArea::vertical().id_salt("page").show(ui, |ui| {
+                // Locked during a run: if the AI ever sees or clicks this
+                // window, nothing but Stop (above) does anything.
+                ui.add_enabled_ui(unlocked, |ui| match self.tab {
                     Tab::Do => self.do_tab(ui),
                     Tab::Skills => self.skills_tab(ui),
                     Tab::Settings => self.settings_tab(ui),
                 });
+            });
         });
         if let Some((q, at)) = self.run.pending().map(|(q, at)| (q.to_string(), at)) {
             if let Some(allow) = confirm_modal(ui.ctx(), &q, at) {
-                if let Some(cmd) = self.run.answer(allow) {
-                    self.window(ui.ctx(), cmd);
-                }
+                self.run.answer(allow);
             }
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Closing the window stops the run and denies a pending question.
-        self.run.stop();
+        // Closing the window stops the run and denies a pending question; the
+        // run's thread is joined (with a timeout) after the window is gone.
+        if let Some(t) = self.run.shutdown() {
+            if let Ok(mut v) = self.exit.lock() {
+                v.push(t);
+            }
+        }
     }
 }

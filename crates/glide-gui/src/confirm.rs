@@ -3,7 +3,8 @@
 //! [`GuiConfirmer`] runs on the agent's thread: it hands the question to the
 //! UI and blocks until a human answers. Anything other than an explicit Allow
 //! (the request dropped, Stop pressed, the window closed) is a Deny.
-use crate::run::{Notify, RunEvent};
+use crate::guard::FocusFlag;
+use crate::run::{request_hide, Notify, RunEvent};
 use glide_safety::{sanitize, Confirmer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
@@ -37,15 +38,39 @@ impl ConfirmRequest {
     }
 }
 
+/// The UI's answer to "hide the window": true = out of the way (or nothing
+/// to do), false = it couldn't (the run stops). Dropping it means false.
+pub struct HideAck(SyncSender<bool>);
+
+impl std::fmt::Debug for HideAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HideAck")
+    }
+}
+
+impl HideAck {
+    pub fn new() -> (HideAck, Receiver<bool>) {
+        let (tx, rx) = sync_channel(1);
+        (HideAck(tx), rx)
+    }
+
+    pub fn answer(self, hidden: bool) {
+        let _ = self.0.try_send(hidden);
+    }
+}
+
 /// Asks the human in the app. Never driven by model output.
 pub struct GuiConfirmer {
     events: Sender<RunEvent>,
     notify: Notify,
     cancel: Arc<AtomicBool>,
-    /// The window is minimized during actions: after an answer, wait for the
-    /// UI to minimize it again before the step runs (or the next screenshot).
+    /// A real run: after an answer, the window must be out of the way again
+    /// (the UI confirms) before the step runs or the next screenshot.
     hide: bool,
-    settle: Duration,
+    hide_wait: Duration,
+    /// Set once a human has interacted with the app (keyboard focus may
+    /// have moved): see [`crate::guard::FocusGuard`].
+    focus: Option<FocusFlag>,
     /// How often the cancel flag is checked while waiting.
     poll: Duration,
 }
@@ -56,16 +81,22 @@ impl GuiConfirmer {
         notify: Notify,
         cancel: Arc<AtomicBool>,
         hide: bool,
-        settle: Duration,
+        hide_wait: Duration,
     ) -> GuiConfirmer {
         GuiConfirmer {
             events,
             notify,
             cancel,
             hide,
-            settle,
+            hide_wait,
+            focus: None,
             poll: Duration::from_millis(50),
         }
+    }
+
+    pub fn with_focus_flag(mut self, focus: FocusFlag) -> GuiConfirmer {
+        self.focus = Some(focus);
+        self
     }
 
     fn cancelled(&self) -> bool {
@@ -97,10 +128,14 @@ impl Confirmer for GuiConfirmer {
         }
         (self.notify)();
         let answer = self.wait(&rx);
-        if self.hide && !self.cancelled() {
-            std::thread::sleep(self.settle);
+        let hidden = !self.hide
+            || (!self.cancelled()
+                && request_hide(&self.events, &self.notify, &self.cancel, self.hide_wait));
+        let allowed = answer && hidden && !self.cancelled();
+        if let Some(f) = &self.focus {
+            f.answered(allowed);
         }
-        answer && !self.cancelled()
+        allowed
     }
 }
 
@@ -115,7 +150,13 @@ pub struct ConfirmPrompt {
 }
 
 /// Line prefixes the engine and replayer use for model- or skill-authored text.
-const UNTRUSTED_PREFIXES: [&str; 3] = ["model says:", "skill step:", "re-targeted by the model:"];
+/// Element names under the point are app-reported text, also untrusted.
+const UNTRUSTED_PREFIXES: [&str; 4] = [
+    "model says:",
+    "skill step:",
+    "re-targeted by the model:",
+    "target (element under the point",
+];
 
 impl ConfirmPrompt {
     pub fn parse(question: &str) -> ConfirmPrompt {
@@ -218,11 +259,44 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing asked once cancelled");
     }
 
-    #[test]
-    fn waits_for_the_window_to_hide_after_an_answer() {
+    /// Answers the question with `allow`, then the hide request with `hidden`.
+    fn ask_hiding(allow: bool, hidden: bool) -> (bool, crate::guard::Focus) {
         let (c, rx, _) = confirmer(true);
+        let focus = FocusFlag::default();
+        let mut c = c.with_focus_flag(focus.clone());
+        let t = std::thread::spawn(move || c.confirm("q"));
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            RunEvent::Confirm(req) => req.answer(allow),
+            other => panic!("unexpected {other:?}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            RunEvent::Hide(ack) => ack.answer(hidden),
+            other => panic!("unexpected {other:?}"),
+        }
+        (t.join().unwrap(), focus.get())
+    }
+
+    #[test]
+    fn hides_again_after_an_answer_and_tracks_focus() {
+        use crate::guard::Focus;
+        assert_eq!(ask_hiding(true, true), (true, Focus::Allowed));
+        assert_eq!(ask_hiding(false, true), (false, Focus::Unknown));
+        // The window couldn't hide: the step doesn't run.
+        assert_eq!(ask_hiding(true, false), (false, Focus::Unknown));
+    }
+
+    #[test]
+    fn hide_request_times_out_as_a_failure() {
+        let (c, rx, _) = confirmer(true);
+        let mut c = c;
+        let t = std::thread::spawn(move || c.confirm("q"));
         let start = Instant::now();
-        assert!(ask(c, rx, |r| r.answer(true)));
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            RunEvent::Confirm(req) => req.answer(true),
+            other => panic!("unexpected {other:?}"),
+        }
+        let _held = rx.recv_timeout(Duration::from_secs(5)).unwrap(); // never acked
+        assert!(!t.join().unwrap());
         assert!(start.elapsed() >= Duration::from_millis(30));
     }
 
@@ -239,12 +313,10 @@ mod tests {
         let q = "Enter can submit forms\n   action: {\"type\":\"key\"}\n   target (element under the point, as reported by the app): button \"Send\"\n   model says: press \u{202E}enter\x1b now";
         let p = ConfirmPrompt::parse(q);
         assert_eq!(p.reason, "Enter can submit forms");
-        assert_eq!(p.details.len(), 2);
-        assert!(p.details[0].starts_with("action:"));
-        assert_eq!(
-            p.untrusted,
-            vec!["model says: press enter  now".to_string()]
-        );
+        assert_eq!(p.details, vec!["action: {\"type\":\"key\"}"]);
+        assert_eq!(p.untrusted.len(), 2, "element names are app text");
+        assert!(p.untrusted[0].starts_with("target (element under the point"));
+        assert_eq!(p.untrusted[1], "model says: press enter  now");
         let skill = "risky\n   action: {}\n   skill step: click Pay\n   (using recorded fallback point)\n   re-targeted by the model: moved";
         let p = ConfirmPrompt::parse(skill);
         assert_eq!(

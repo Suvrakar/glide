@@ -63,3 +63,49 @@ fn modal_keys_are_consumed() {
     assert!(glide_gui::take_modal_keys(&mut input));
     assert_eq!(input.events, vec![key(Key::A)]);
 }
+
+/// Clicks Allow with the primary button; returns every frame's answer.
+fn click_allow(shown: Instant) -> Vec<Option<bool>> {
+    let ctx = egui::Context::default();
+    let q = "risky\n   action: {}";
+    let mut answers = Vec::new();
+    let mut frame = |events: Vec<Event>| {
+        let input = RawInput {
+            events,
+            ..RawInput::default()
+        };
+        let mut a = None;
+        let _ = ctx.run_ui(input, |ui| a = confirm_modal(ui.ctx(), q, shown));
+        answers.push(a);
+    };
+    frame(vec![]);
+    frame(vec![]);
+    let rect: egui::Rect = ctx
+        .data(|d| d.get_temp(egui::Id::new(glide_gui::ALLOW_RECT_ID)))
+        .expect("Allow was drawn");
+    let pos = rect.center();
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![Event::PointerMoved(pos)]);
+    frame(vec![button(true)]);
+    frame(vec![button(false)]);
+    frame(vec![]);
+    answers
+}
+
+#[test]
+fn a_primary_click_after_the_delay_allows() {
+    let answers = click_allow(Instant::now() - Duration::from_secs(5));
+    assert!(answers.contains(&Some(true)), "{answers:?}");
+    assert!(!answers.contains(&Some(false)), "{answers:?}");
+}
+
+#[test]
+fn a_click_before_the_delay_does_nothing() {
+    let answers = click_allow(Instant::now());
+    assert!(answers.iter().all(|a| a.is_none()), "{answers:?}");
+}

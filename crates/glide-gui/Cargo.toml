@@ -22,6 +22,10 @@ tokio.workspace = true
 eframe = { workspace = true }
 winit = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Desktop notification when a question is waiting (already in the tree via glide-a11y).
+zbus.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 glide-core.workspace = true

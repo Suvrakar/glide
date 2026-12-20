@@ -110,7 +110,7 @@ const DONE: &str = r#"{"thought":"finished","action":{"type":"done","summary":"a
 
 fn opts() -> WorkerOptions {
     WorkerOptions {
-        settle: Duration::from_millis(10),
+        hide_wait: Duration::from_secs(5),
     }
 }
 
@@ -130,8 +130,13 @@ fn collect(
             .expect("run hung")
         {
             RunEvent::Started { .. } => kinds.push("started".to_string()),
-            RunEvent::Hide => kinds.push("hide".into()),
-            RunEvent::Step(s) => kinds.push(format!("step {} {}", s.step, s.decision)),
+            RunEvent::Hide(ack) => {
+                kinds.push("hide".into());
+                ack.answer(true);
+            }
+            RunEvent::Step(s) => {
+                kinds.push(format!("step {} {}: {}", s.step, s.decision, s.result))
+            }
             RunEvent::Confirm(req) => {
                 kinds.push("confirm".into());
                 match answer(&req.question) {
@@ -167,13 +172,18 @@ fn task_runs_hides_and_shows_steps_with_the_shot() {
         match h.events.recv_timeout(Duration::from_secs(10)).unwrap() {
             RunEvent::Step(s) => {
                 if s.step == 1 {
-                    assert_eq!(s.point, Some((640, 360)));
-                    shot_seen = s.shot.is_some();
+                    // 1280x720 screen, thumbnail 960x540.
+                    assert_eq!(s.point, Some((480, 270)));
+                    let shot = s.shot.as_ref().expect("the screenshot the AI saw");
+                    shot_seen = (shot.width, shot.height) == (960, 540);
                 }
                 kinds.push(format!("step {}", s.step));
             }
             RunEvent::Finished(e) => break e,
-            RunEvent::Hide => kinds.push("hide".into()),
+            RunEvent::Hide(ack) => {
+                kinds.push("hide".into());
+                ack.answer(true);
+            }
             RunEvent::Started { label, .. } => kinds.push(label),
             RunEvent::Confirm(_) => panic!("nothing risky here"),
         }
@@ -217,7 +227,15 @@ fn risky_step_is_asked_in_the_app() {
         );
         Some(true)
     });
-    assert!(kinds.contains(&"step 1 confirmed".to_string()), "{kinds:?}");
+    assert!(
+        kinds.contains(&"step 1 confirmed: ok".to_string()),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "hide").count(),
+        2,
+        "hidden before the first shot and again after the answer: {kinds:?}"
+    );
     assert_eq!(end, RunEnd::Done("all good".into()));
     assert_eq!(host.performed.lock().unwrap().len(), 1);
 
@@ -229,10 +247,56 @@ fn risky_step_is_asked_in_the_app() {
     let h = start_task(host.clone(), task(false), notify(), opts());
     let (kinds, _) = collect(&h.events, |_| None);
     assert!(
-        kinds.contains(&"step 1 declined by user".to_string()),
+        kinds.contains(&"step 1 declined by user: not executed".to_string()),
         "{kinds:?}"
     );
     assert!(host.performed.lock().unwrap().is_empty());
+}
+
+const TYPE: &str = r#"{"thought":"write","action":{"type":"type","text":"hello"}}"#;
+
+#[test]
+fn blind_typing_after_an_answer_is_refused_until_a_click() {
+    let host = Arc::new(FakeHost {
+        replies: vec![ENTER, TYPE, CLICK, TYPE, DONE],
+        ..FakeHost::default()
+    });
+    let h = start_task(host.clone(), task(false), notify(), opts());
+    let (kinds, end) = collect(&h.events, |_| Some(true));
+    assert_eq!(end, RunEnd::Done("all good".into()));
+    let refused = format!(
+        "step 2 allowed: error: {}",
+        glide_gui::guard::FOCUS_FEEDBACK
+    );
+    assert!(kinds.contains(&refused), "{kinds:?}");
+    assert!(
+        kinds.contains(&"step 4 allowed: ok".to_string()),
+        "{kinds:?}"
+    );
+    // Enter (allowed), click, typing after the click: the refused typing never ran.
+    let performed = host.performed.lock().unwrap();
+    assert_eq!(performed.len(), 3, "{performed:?}");
+    // The model was told why.
+    assert!(host.seen.lock().unwrap()[2].contains("Focus may have changed"));
+}
+
+#[test]
+fn a_window_that_cannot_hide_stops_the_run() {
+    let host = Arc::new(FakeHost {
+        replies: vec![CLICK, DONE],
+        ..FakeHost::default()
+    });
+    let h = start_task(host.clone(), task(false), notify(), opts());
+    let end = loop {
+        match h.events.recv_timeout(Duration::from_secs(10)).unwrap() {
+            RunEvent::Hide(ack) => ack.answer(false),
+            RunEvent::Finished(e) => break e,
+            _ => {}
+        }
+    };
+    assert_eq!(end, RunEnd::Failed(glide_gui::run::HIDE_FAILED.into()));
+    assert!(host.performed.lock().unwrap().is_empty());
+    assert!(host.seen.lock().unwrap().is_empty(), "no screenshot sent");
 }
 
 #[test]
@@ -250,6 +314,7 @@ fn stop_while_confirming_denies_and_cancels() {
                 cancel.store(true, Ordering::SeqCst);
                 held.push(req); // never answered
             }
+            RunEvent::Hide(ack) => ack.answer(true),
             RunEvent::Finished(e) => break e,
             _ => {}
         }
