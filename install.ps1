@@ -11,12 +11,12 @@
 #   GLIDE_INSTALL_DIR      install directory
 #   GLIDE_INSTALL_DRY_RUN  set to 1 to print what would happen without downloading
 
-$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-
-$Repo = 'Suvrakar/glide'
-
 function Install-Glide {
+    # Scoped to this function, so `irm | iex` doesn't change the caller's session.
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version Latest
+    $Repo = 'Suvrakar/glide'
+
     $arch = $env:PROCESSOR_ARCHITECTURE
     if ($arch -ne 'AMD64') {
         # ARM64 Windows can run the x64 build under emulation.
@@ -68,7 +68,11 @@ function Install-Glide {
 
         Expand-Archive -Path $zip -DestinationPath $tmp -Force
         New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-        Copy-Item -Force (Join-Path $tmp "glide-$target\glide.exe") (Join-Path $installDir 'glide.exe')
+        try {
+            Copy-Item -Force (Join-Path $tmp "glide-$target\glide.exe") (Join-Path $installDir 'glide.exe')
+        } catch {
+            throw "Could not write $installDir\glide.exe ($($_.Exception.Message)). If glide is running (e.g. as an MCP server), close it and retry."
+        }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }

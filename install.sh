@@ -58,6 +58,15 @@ esac
 
 asset="glide-${target}.tar.gz"
 version="${GLIDE_VERSION:-latest}"
+case "$version" in
+    latest) ;;
+    v[0-9]*)
+        case "$version" in
+            *[!A-Za-z0-9.+-]*) err "invalid GLIDE_VERSION '$version' (expected a tag like v0.2.0)" ;;
+        esac
+        ;;
+    *) err "invalid GLIDE_VERSION '$version' (expected a tag like v0.2.0, or 'latest')" ;;
+esac
 if [ "$version" = "latest" ]; then
     base_url="https://github.com/${REPO}/releases/latest/download"
 else
@@ -90,7 +99,13 @@ else
 fi
 
 tmp="$(mktemp -d 2>/dev/null || mktemp -d -t glide-install)"
-trap 'rm -rf "$tmp"' EXIT INT TERM
+staged=""
+cleanup() {
+    rm -rf "$tmp"
+    if [ -n "$staged" ]; then rm -f "$staged"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 say "Downloading ${asset} ..."
 fetch "${base_url}/${asset}" "${tmp}/${asset}" || err "download failed: ${base_url}/${asset} (has a release been published yet?)"
@@ -105,9 +120,11 @@ say "Checksum OK."
 tar -xzf "${tmp}/${asset}" -C "$tmp"
 mkdir -p "$install_dir"
 # Copy to a temp name then rename, so a running glide is never half-overwritten.
-cp "${tmp}/glide-${target}/glide" "${install_dir}/.glide.tmp.$$"
-chmod 755 "${install_dir}/.glide.tmp.$$"
-mv -f "${install_dir}/.glide.tmp.$$" "${install_dir}/glide"
+staged="${install_dir}/.glide.tmp.$$"
+cp "${tmp}/glide-${target}/glide" "$staged"
+chmod 755 "$staged"
+mv -f "$staged" "${install_dir}/glide"
+staged=""
 
 say "Installed glide to ${install_dir}/glide"
 "${install_dir}/glide" --version 2>/dev/null || true
