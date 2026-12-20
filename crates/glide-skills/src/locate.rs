@@ -6,9 +6,9 @@ use glide_core::Point;
 /// An 8-bit grayscale image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gray {
-    pub w: u32,
-    pub h: u32,
-    pub px: Vec<u8>,
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
 }
 
 /// Largest template side, in shot-space pixels.
@@ -18,16 +18,59 @@ pub const MATCH_THRESHOLD: f32 = 0.80;
 /// Peaks further apart than this (shot px) both above threshold are ambiguous.
 pub const AMBIGUITY_DISTANCE: i32 = 8;
 
+/// Coarse pass: sample every 4th pixel...
 const COARSE: u32 = 4;
-const CANDIDATES: usize = 5;
+/// ...of an 8x8 box average. The overlapping window makes the coarse pass
+/// tolerant of the up-to-2-px phase error between the template's and the
+/// shot's 4-px grids, which matters for thin (1-px) strokes such as text.
+const COARSE_WINDOW: u32 = 8;
+/// Template phases tried in the coarse pass: offsets 0, PHASE_STEP, ... < 4
+/// on each axis, so the residual phase error is below PHASE_STEP px.
+const PHASE_STEP: u32 = 2;
+/// An unrefined coarse maximum within this of the winner's coarse score
+/// counts as a possible duplicate (→ Ambiguous).
+const UNEXAMINED_TIE_MARGIN: f32 = 0.03;
+/// Coarse candidates refined at full resolution.
+const CANDIDATES: usize = 16;
+/// The coarse template is "uninformative" when its per-pixel variance is
+/// below this fraction of the full template's (fine textures blur to flat).
+const COARSE_MIN_VARIANCE_RATIO: f64 = 0.01;
+/// Cap on positions scored by the full-resolution fallback; the stride grows
+/// (from 2) until the grid fits. Bounds the fallback to ~40k x 4096 MACs.
+const MAX_FALLBACK_POSITIONS: u64 = 40_000;
 const CANDIDATE_SPACING: i32 = 2;
 const REFINE_RADIUS: i32 = 6;
 /// Per-pixel variance below which an image patch is "flat".
 const FLAT_VARIANCE: f64 = 1e-3;
-/// Longest base64 template string accepted (a 64x64 PNG is far smaller).
-const MAX_TEMPLATE_B64: usize = 64 * 1024;
+/// Longest base64 template string accepted (a 64x64 grayscale PNG of pure
+/// noise is about 5.6 KiB in base64).
+pub const MAX_TEMPLATE_B64: usize = 16 * 1024;
 
 impl Gray {
+    /// A `w`x`h` image; `px` must hold exactly `w * h` bytes, row-major.
+    pub fn new(w: u32, h: u32, px: Vec<u8>) -> Result<Gray, SkillError> {
+        if px.len() as u64 != w as u64 * h as u64 {
+            return Err(SkillError::Invalid(format!(
+                "gray image {w}x{h} needs {} bytes, got {}",
+                w as u64 * h as u64,
+                px.len()
+            )));
+        }
+        Ok(Gray { w, h, px })
+    }
+
+    pub fn w(&self) -> u32 {
+        self.w
+    }
+
+    pub fn h(&self) -> u32 {
+        self.h
+    }
+
+    pub fn px(&self) -> &[u8] {
+        &self.px
+    }
+
     /// ITU-R BT.601 luma.
     pub fn from_rgba(frame: &glide_capture::Frame) -> Gray {
         let px = frame
@@ -69,27 +112,57 @@ impl Gray {
         Gray { w: cw, h: ch, px }
     }
 
-    fn at(&self, x: u32, y: u32) -> u8 {
-        self.px[(y * self.w + x) as usize]
-    }
-
-    /// Box-filter downscale by an integer factor (partial edge blocks dropped).
-    fn downscale(&self, f: u32) -> Gray {
-        let (w, h) = (self.w / f, self.h / f);
+    /// Mean of every `k`x`k` window whose top-left is a multiple of `step`
+    /// (only windows fully inside the image).
+    fn box_sample(&self, k: u32, step: u32) -> Gray {
+        if self.w < k || self.h < k {
+            return Gray {
+                w: 0,
+                h: 0,
+                px: Vec::new(),
+            };
+        }
+        let (w, h) = ((self.w - k) / step + 1, (self.h - k) / step + 1);
+        let integral = Integral::new(self);
+        let n = (k * k) as f64;
         let mut px = Vec::with_capacity((w * h) as usize);
-        let n = f * f;
-        for by in 0..h {
-            for bx in 0..w {
-                let mut sum = 0u32;
-                for y in by * f..(by + 1) * f {
-                    for x in bx * f..(bx + 1) * f {
-                        sum += self.at(x, y) as u32;
-                    }
-                }
-                px.push(((sum + n / 2) / n) as u8);
+        for y in 0..h {
+            for x in 0..w {
+                let sum = integral.rect(
+                    (x * step) as usize,
+                    (y * step) as usize,
+                    k as usize,
+                    k as usize,
+                );
+                px.push((sum / n).round() as u8);
             }
         }
         Gray { w, h, px }
+    }
+}
+
+/// (w+1)x(h+1) integral image of pixel values.
+struct Integral {
+    stride: usize,
+    sum: Vec<f64>,
+}
+
+impl Integral {
+    fn new(g: &Gray) -> Integral {
+        let (w, h) = (g.w as usize, g.h as usize);
+        let mut sum = vec![0.0; (w + 1) * (h + 1)];
+        for y in 0..h {
+            let mut row = 0.0;
+            for x in 0..w {
+                row += g.px[y * w + x] as f64;
+                sum[(y + 1) * (w + 1) + x + 1] = sum[y * (w + 1) + x + 1] + row;
+            }
+        }
+        Integral { stride: w + 1, sum }
+    }
+
+    fn rect(&self, x: usize, y: usize, w: usize, h: usize) -> f64 {
+        Searchable::rect(&self.sum, self.stride, x, y, w, h)
     }
 }
 
@@ -133,19 +206,26 @@ pub fn decode_template(s: &str) -> Result<Gray, SkillError> {
 
 /// Crop a template of up to 64x64 centred on `p` (shot space), shifted to stay
 /// inside the shot. The anchor is where `p` falls inside the template.
-pub fn make_target(shot: &Gray, p: Point) -> StepTarget {
+///
+/// Errors on an empty shot (nothing to crop).
+pub fn make_target(shot: &Gray, p: Point) -> Result<StepTarget, SkillError> {
+    if shot.w == 0 || shot.h == 0 {
+        return Err(SkillError::Invalid(
+            "cannot make a target from an empty shot".into(),
+        ));
+    }
     let tw = TEMPLATE_SIDE.min(shot.w);
     let th = TEMPLATE_SIDE.min(shot.h);
     let px = p.x.clamp(0, shot.w.saturating_sub(1) as i32);
     let py = p.y.clamp(0, shot.h.saturating_sub(1) as i32);
     let x0 = (px - (tw / 2) as i32).clamp(0, (shot.w - tw) as i32);
     let y0 = (py - (th / 2) as i32).clamp(0, (shot.h - th) as i32);
-    StepTarget {
+    Ok(StepTarget {
         template: encode_template(&shot.crop(x0, y0, tw, th)),
         anchor: [(px - x0) as u32, (py - y0) as u32],
-        fallback_point: [p.x, p.y],
+        fallback_point: [px, py],
         shot_size: [shot.w, shot.h],
-    }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,6 +244,11 @@ struct Prepared {
 }
 
 impl Prepared {
+    /// Per-pixel variance.
+    fn variance(&self) -> f64 {
+        self.energy / self.zero_mean.len() as f64
+    }
+
     /// `None` when the template is flat (nothing to match).
     fn new(t: &Gray) -> Option<Prepared> {
         let n = t.px.len() as f64;
@@ -248,6 +333,9 @@ impl Searchable {
     }
 }
 
+/// Coarse grid width, height, best score per cell and the phase it came from.
+type PhaseGrid = (u32, u32, Vec<f32>, Vec<(u32, u32)>);
+
 /// A scored position (template top-left).
 #[derive(Debug, Clone, Copy)]
 struct Peak {
@@ -275,14 +363,15 @@ fn pick_spread(mut peaks: Vec<Peak>, k: usize, spacing: i32) -> Vec<Peak> {
     kept
 }
 
-/// Coarse pass: every position, return the score grid.
-fn score_grid(img: &Searchable, t: &Prepared) -> Option<(u32, u32, Vec<f32>)> {
+/// Score every `stride`-th position; grid cell (i, j) is position
+/// (i * stride, j * stride).
+fn score_grid(img: &Searchable, t: &Prepared, stride: u32) -> Option<(u32, u32, Vec<f32>)> {
     let (mx, my) = img.max_xy(t)?;
-    let (gw, gh) = (mx + 1, my + 1);
+    let (gw, gh) = (mx / stride + 1, my / stride + 1);
     let mut grid = Vec::with_capacity((gw * gh) as usize);
     for y in 0..gh {
         for x in 0..gw {
-            grid.push(img.ncc(t, x, y));
+            grid.push(img.ncc(t, x * stride, y * stride));
         }
     }
     Some((gw, gh, grid))
@@ -331,56 +420,129 @@ fn refine(img: &Searchable, t: &Prepared, cx: i32, cy: i32, r: i32) -> Option<Pe
 /// Find the template in `shot` (shot space); returns the action point (match
 /// top-left + anchor).
 ///
-/// Coarse-to-fine zero-mean NCC: search every position at 1/4 scale, keep the
-/// top 5 spread-out local maxima, refine each at full scale within ±6 px.
+/// Coarse-to-fine zero-mean NCC:
+/// 1. Coarse: 8x8 box means sampled every 4 px, for both images; score every
+///    coarse position; keep the best 16 local maxima at least 2 coarse px
+///    apart.
+/// 2. Refine each candidate at full resolution within ±6 px.
+/// 3. Best refined score ≥ 0.80 → Found, unless another refined peak more
+///    than 8 px away also scores ≥ 0.80 → Ambiguous. If more coarse maxima
+///    within 0.03 of the winner's coarse score were left unrefined (a highly
+///    repetitive screen), the answer is Ambiguous too: an unexamined
+///    duplicate could be the real one.
+///
+/// If the template has no usable coarse structure (too small, or a fine
+/// texture that blurs flat), the full-resolution image is scanned on a grid
+/// of stride ≥ 2, grown so that at most 40k positions are scored, and the
+/// best grid points are refined within ±stride.
+///
+/// Bad input (undecodable or flat template, anchor outside the template,
+/// template larger than the shot) is `NotFound { best: 0.0 }`.
 pub fn locate(shot: &Gray, target: &StepTarget) -> Located {
     let not_found = Located::NotFound { best: 0.0 };
     let Ok(tpl) = decode_template(&target.template) else {
         return not_found;
     };
+    if target.anchor[0] >= tpl.w || target.anchor[1] >= tpl.h {
+        return not_found;
+    }
     let Some(full_t) = Prepared::new(&tpl) else {
         return not_found;
     };
     let full = Searchable::new(shot);
-    if full.max_xy(&full_t).is_none() {
+    let Some((mx, my)) = full.max_xy(&full_t) else {
         return not_found;
-    }
+    };
 
-    let coarse_t = Prepared::new(&tpl.downscale(COARSE)).filter(|t| t.w >= 3 && t.h >= 3);
-    let refined: Vec<Peak> = match coarse_t {
-        Some(ct) => {
-            let coarse = Searchable::new(&shot.downscale(COARSE));
-            let Some((gw, gh, grid)) = score_grid(&coarse, &ct) else {
+    let coarse_t = Prepared::new(&tpl.box_sample(COARSE_WINDOW, COARSE)).filter(|ct| {
+        ct.w >= 3 && ct.h >= 3 && ct.variance() >= COARSE_MIN_VARIANCE_RATIO * full_t.variance()
+    });
+    let (mut refined, unexamined) = match coarse_t {
+        Some(_) => {
+            let coarse = Searchable::new(&shot.box_sample(COARSE_WINDOW, COARSE));
+            // Score each template phase; per coarse cell keep the best phase.
+            // Cell (i, j) of phase (ox, oy) means template top-left at
+            // (4i - ox, 4j - oy).
+            let mut best_grid: Option<PhaseGrid> = None;
+            for oy in (0..COARSE).step_by(PHASE_STEP as usize) {
+                for ox in (0..COARSE).step_by(PHASE_STEP as usize) {
+                    let shifted = tpl.crop(ox as i32, oy as i32, tpl.w, tpl.h);
+                    let Some(pt) = Prepared::new(&shifted.box_sample(COARSE_WINDOW, COARSE))
+                        .filter(|t| t.w >= 3 && t.h >= 3)
+                    else {
+                        continue;
+                    };
+                    let Some((gw, gh, grid)) = score_grid(&coarse, &pt, 1) else {
+                        continue;
+                    };
+                    match &mut best_grid {
+                        None => {
+                            let phases = vec![(ox, oy); grid.len()];
+                            best_grid = Some((gw, gh, grid, phases));
+                        }
+                        Some((bw, bh, bgrid, phases)) => {
+                            for y in 0..gh.min(*bh) {
+                                for x in 0..gw.min(*bw) {
+                                    let (a, b) = ((y * *bw + x) as usize, (y * gw + x) as usize);
+                                    if grid[b] > bgrid[a] {
+                                        bgrid[a] = grid[b];
+                                        phases[a] = (ox, oy);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((gw, _gh, grid, phases)) = best_grid else {
                 return not_found;
             };
-            let candidates =
-                pick_spread(local_maxima(gw, gh, &grid), CANDIDATES, CANDIDATE_SPACING);
-            candidates
+            let gh = grid.len() as u32 / gw;
+            let mut picked = pick_spread(
+                local_maxima(gw, gh, &grid),
+                CANDIDATES + 1,
+                CANDIDATE_SPACING,
+            );
+            let extra = (picked.len() > CANDIDATES).then(|| picked.remove(CANDIDATES));
+            let refined: Vec<(Peak, f32)> = picked
                 .iter()
                 .filter_map(|c| {
-                    refine(
+                    let (ox, oy) = phases[(c.y as u32 * gw + c.x as u32) as usize];
+                    let p = refine(
                         &full,
                         &full_t,
-                        c.x * COARSE as i32,
-                        c.y * COARSE as i32,
+                        c.x * COARSE as i32 - ox as i32,
+                        c.y * COARSE as i32 - oy as i32,
                         REFINE_RADIUS,
-                    )
+                    )?;
+                    Some((p, c.score))
                 })
-                .collect()
+                .collect();
+            (refined, extra)
         }
-        // Template too small or too fine-grained to survive downscaling:
-        // search every full-resolution position instead.
         None => {
-            let Some((gw, gh, grid)) = score_grid(&full, &full_t) else {
+            let positions = (mx as u64 + 1) * (my as u64 + 1);
+            let mut stride = 2u32;
+            while positions / (stride as u64 * stride as u64) > MAX_FALLBACK_POSITIONS {
+                stride += 1;
+            }
+            let Some((gw, gh, grid)) = score_grid(&full, &full_t, stride) else {
                 return not_found;
             };
-            pick_spread(local_maxima(gw, gh, &grid), CANDIDATES, CANDIDATE_SPACING)
+            let s = stride as i32;
+            let refined = pick_spread(local_maxima(gw, gh, &grid), CANDIDATES, CANDIDATE_SPACING)
+                .iter()
+                .filter_map(|c| {
+                    let p = refine(&full, &full_t, c.x * s, c.y * s, s)?;
+                    Some((p, c.score))
+                })
+                .collect();
+            (refined, None)
         }
     };
 
-    let mut refined = refined;
-    refined.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let Some(best) = refined.first().copied() else {
+    refined.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+    let Some(&(best, best_coarse)) = refined.first() else {
         return not_found;
     };
     if best.score < MATCH_THRESHOLD {
@@ -388,10 +550,10 @@ pub fn locate(shot: &Gray, target: &StepTarget) -> Located {
     }
     // Refined peaks sorted best-first: the first one more than 8 px from the
     // best is the second-best distinct peak.
-    if let Some(rival) = refined
+    if let Some((rival, _)) = refined
         .iter()
         .skip(1)
-        .find(|p| far_apart(p, &best, AMBIGUITY_DISTANCE + 1))
+        .find(|(p, _)| far_apart(p, &best, AMBIGUITY_DISTANCE + 1))
     {
         if rival.score >= MATCH_THRESHOLD {
             return Located::Ambiguous {
@@ -400,10 +562,19 @@ pub fn locate(shot: &Gray, target: &StepTarget) -> Located {
             };
         }
     }
+    if let Some(extra) = unexamined {
+        if extra.score >= best_coarse - UNEXAMINED_TIE_MARGIN {
+            return Located::Ambiguous {
+                best: best.score,
+                second: extra.score,
+            };
+        }
+    }
     Located::Found {
+        // anchor < 64 (checked above), so these cannot overflow; saturate anyway.
         point: Point {
-            x: best.x + target.anchor[0] as i32,
-            y: best.y + target.anchor[1] as i32,
+            x: best.x.saturating_add(target.anchor[0] as i32),
+            y: best.y.saturating_add(target.anchor[1] as i32),
         },
         score: best.score,
     }
@@ -502,7 +673,7 @@ mod tests {
             Point { x: 50, y: 40 },
             Point { x: 603, y: 333 },
         ] {
-            let t = make_target(&shot, p);
+            let t = make_target(&shot, p).unwrap();
             assert_found_near(locate(&shot, &t), p);
         }
     }
@@ -511,7 +682,7 @@ mod tests {
     fn finds_template_after_frame_shift() {
         let shot = scene(640, 360, 7);
         let p = Point { x: 222, y: 141 };
-        let t = make_target(&shot, p);
+        let t = make_target(&shot, p).unwrap();
         let (dx, dy) = (37i32, -12i32);
         let mut filler = Rng(99);
         let mut shifted = Gray {
@@ -543,7 +714,7 @@ mod tests {
     fn template_from_another_image_is_not_found() {
         let a = scene(640, 360, 1234);
         let b = scene(640, 360, 98765);
-        let t = make_target(&b, Point { x: 320, y: 180 });
+        let t = make_target(&b, Point { x: 320, y: 180 }).unwrap();
         assert!(
             matches!(locate(&a, &t), Located::NotFound { .. }),
             "{:?}",
@@ -564,7 +735,7 @@ mod tests {
         paste(&mut panel, &button(), 10, 26);
         paste(&mut shot, &panel, 100, 60);
         paste(&mut shot, &panel, 420, 250);
-        let t = make_target(&shot, Point { x: 140, y: 100 });
+        let t = make_target(&shot, Point { x: 140, y: 100 }).unwrap();
         match locate(&shot, &t) {
             Located::Ambiguous { best, second } => {
                 assert!(best >= 0.8 && second >= 0.8, "{best} {second}");
@@ -588,7 +759,7 @@ mod tests {
             }
         }
         paste(&mut shot, &checker, 70, 40);
-        let t = make_target(&shot, Point { x: 102, y: 72 });
+        let t = make_target(&shot, Point { x: 102, y: 72 }).unwrap();
         assert_found_near(locate(&shot, &t), Point { x: 102, y: 72 });
     }
 
@@ -596,14 +767,14 @@ mod tests {
     fn flat_template_is_not_found() {
         let mut shot = scene(640, 360, 3);
         fill(&mut shot, 200, 100, 100, 100, 128);
-        let t = make_target(&shot, Point { x: 250, y: 150 });
+        let t = make_target(&shot, Point { x: 250, y: 150 }).unwrap();
         assert!(matches!(locate(&shot, &t), Located::NotFound { .. }));
     }
 
     #[test]
     fn make_target_clamps_near_edges() {
         let shot = scene(200, 100, 11);
-        let t = make_target(&shot, Point { x: 5, y: 98 });
+        let t = make_target(&shot, Point { x: 5, y: 98 }).unwrap();
         let g = decode_template(&t.template).unwrap();
         assert_eq!((g.w, g.h), (64, 64));
         assert_eq!(t.anchor, [5, 62]);
@@ -611,12 +782,12 @@ mod tests {
         assert_eq!(t.fallback_point, [5, 98]);
         assert_eq!(t.shot_size, [200, 100]);
 
-        let t = make_target(&shot, Point { x: 197, y: 2 });
+        let t = make_target(&shot, Point { x: 197, y: 2 }).unwrap();
         assert_eq!(t.anchor, [197 - 136, 2]);
 
         // A shot smaller than the template size yields a smaller template.
         let tiny = scene(40, 30, 2);
-        let t = make_target(&tiny, Point { x: 20, y: 15 });
+        let t = make_target(&tiny, Point { x: 20, y: 15 }).unwrap();
         let g = decode_template(&t.template).unwrap();
         assert_eq!((g.w, g.h, t.anchor), (40, 30, [20, 15]));
     }
@@ -658,7 +829,7 @@ mod tests {
     #[test]
     fn undecodable_template_is_not_found() {
         let shot = scene(100, 100, 1);
-        let mut t = make_target(&shot, Point { x: 50, y: 50 });
+        let mut t = make_target(&shot, Point { x: 50, y: 50 }).unwrap();
         t.template = "!!".into();
         assert!(matches!(locate(&shot, &t), Located::NotFound { .. }));
     }
@@ -667,7 +838,7 @@ mod tests {
     #[ignore = "timing benchmark; run with --release -- --ignored --nocapture"]
     fn bench_locate_1280x720() {
         let shot = scene(1280, 720, 2024);
-        let t = make_target(&shot, Point { x: 911, y: 433 });
+        let t = make_target(&shot, Point { x: 911, y: 433 }).unwrap();
         let n = 10;
         let start = std::time::Instant::now();
         for _ in 0..n {
@@ -677,5 +848,306 @@ mod tests {
             "locate 1280x720 / 64x64: {:.1} ms per call",
             start.elapsed().as_secs_f64() * 1000.0 / n as f64
         );
+        let text = text_scene(1280, 720);
+        let t = make_target(&text, Point { x: 777, y: 301 }).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..n {
+            // The synthetic text layout repeats at this size, so Ambiguous is
+            // a legitimate answer here; this only measures time.
+            assert!(!matches!(locate(&text, &t), Located::NotFound { .. }));
+        }
+        println!(
+            "locate 1280x720 text / 64x64: {:.1} ms per call",
+            start.elapsed().as_secs_f64() * 1000.0 / n as f64
+        );
+        let mut fine = scene(1280, 720, 8);
+        let mut checker = Gray::new(64, 64, vec![0; 64 * 64]).unwrap();
+        for y in 0..64 {
+            for x in 0..64 {
+                checker.px[(y * 64 + x) as usize] = if (x + y) % 2 == 0 { 30 } else { 220 };
+            }
+        }
+        paste(&mut fine, &checker, 701, 333);
+        let t = make_target(&fine, Point { x: 733, y: 365 }).unwrap();
+        let start = std::time::Instant::now();
+        assert_found_near(locate(&fine, &t), Point { x: 733, y: 365 });
+        println!(
+            "locate 1280x720 fine-texture fallback: {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    // ---- Fix round 1 ----
+
+    #[test]
+    fn gray_new_checks_buffer_length() {
+        assert!(Gray::new(3, 2, vec![0; 6]).is_ok());
+        assert!(Gray::new(3, 2, vec![0; 5]).is_err());
+        let g = Gray::new(3, 2, vec![7; 6]).unwrap();
+        assert_eq!((g.w(), g.h(), g.px().len()), (3, 2, 6));
+    }
+
+    #[test]
+    fn make_target_on_empty_shot_is_an_error() {
+        let empty = Gray::new(0, 0, vec![]).unwrap();
+        assert!(make_target(&empty, Point { x: 0, y: 0 }).is_err());
+        let line = Gray::new(5, 0, vec![]).unwrap();
+        assert!(make_target(&line, Point { x: 1, y: 0 }).is_err());
+    }
+
+    #[test]
+    fn hostile_anchor_does_not_panic() {
+        let shot = scene(200, 120, 4);
+        let mut t = make_target(&shot, Point { x: 100, y: 60 }).unwrap();
+        for anchor in [[u32::MAX, 0], [i32::MAX as u32, 3], [64, 64]] {
+            t.anchor = anchor;
+            assert!(
+                matches!(locate(&shot, &t), Located::NotFound { .. }),
+                "{anchor:?}"
+            );
+        }
+    }
+
+    /// 5x7 bitmap glyphs, 1-px strokes: rows top to bottom, '#' = ink.
+    fn glyph(c: char) -> [&'static str; 7] {
+        match c {
+            'a' => [
+                ".....", ".....", ".###.", "....#", ".####", "#...#", ".####",
+            ],
+            'e' => [
+                ".....", ".....", ".###.", "#...#", "#####", "#....", ".###.",
+            ],
+            'f' => [
+                "..##.", ".#...", "####.", ".#...", ".#...", ".#...", ".#...",
+            ],
+            'i' => [
+                "..#..", ".....", ".##..", "..#..", "..#..", "..#..", ".###.",
+            ],
+            'l' => [
+                ".##..", "..#..", "..#..", "..#..", "..#..", "..#..", ".###.",
+            ],
+            'n' => [
+                ".....", ".....", "#.##.", "##..#", "#...#", "#...#", "#...#",
+            ],
+            'o' => [
+                ".....", ".....", ".###.", "#...#", "#...#", "#...#", ".###.",
+            ],
+            's' => [
+                ".....", ".....", ".####", "#....", ".###.", "....#", "####.",
+            ],
+            't' => [
+                ".#...", ".#...", "####.", ".#...", ".#...", ".#..#", "..##.",
+            ],
+            'v' => [
+                ".....", ".....", "#...#", "#...#", "#...#", ".#.#.", "..#..",
+            ],
+            'w' => [
+                ".....", ".....", "#...#", "#...#", "#.#.#", "#.#.#", ".#.#.",
+            ],
+            'd' => [
+                "....#", "....#", ".####", "#...#", "#...#", "#...#", ".####",
+            ],
+            _ => ["....."; 7],
+        }
+    }
+
+    fn text(g: &mut Gray, x: u32, y: u32, s: &str, ink: u8) {
+        for (k, c) in s.chars().enumerate() {
+            for (row, bits) in glyph(c).iter().enumerate() {
+                for (col, b) in bits.bytes().enumerate() {
+                    if b == b'#' {
+                        let (px, py) = (x + k as u32 * 6 + col as u32, y + row as u32);
+                        if px < g.w && py < g.h {
+                            g.px[(py * g.w + px) as usize] = ink;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A text-heavy "editor" window: white background, 1-px panel borders,
+    /// a menu bar and lines of words.
+    fn text_scene(w: u32, h: u32) -> Gray {
+        let mut g = Gray {
+            w,
+            h,
+            px: vec![242; (w * h) as usize],
+        };
+        fill(&mut g, 0, 0, w, 18, 225);
+        fill(&mut g, 0, 18, w, 1, 160);
+        fill(&mut g, 150, 19, 1, h - 19, 170);
+        let menu = ["file", "edit", "view", "tools"];
+        for (i, m) in menu.iter().enumerate() {
+            text(&mut g, 6 + i as u32 * 45, 6, m, 20);
+        }
+        let words = [
+            "lane", "stone", "fade", "inlet", "vista", "tide", "solid", "wave", "dent", "lost",
+        ];
+        let mut k = 0;
+        for line in 0..((h - 40) / 13) {
+            let mut x = 160 + (line * 7) % 23;
+            while x + 40 < w {
+                let wd = words[(k * 7 + line as usize) % words.len()];
+                text(&mut g, x, 30 + line * 13, wd, 25);
+                x += wd.len() as u32 * 6 + 6 + (k as u32 % 3) * 2;
+                k += 1;
+            }
+        }
+        for i in 0..((h - 40) / 18) {
+            text(&mut g, 8, 30 + i * 18, words[i as usize % words.len()], 60);
+        }
+        g
+    }
+
+    fn shift(g: &Gray, dx: i32, dy: i32, fill_v: u8) -> Gray {
+        let mut out = Gray {
+            w: g.w,
+            h: g.h,
+            px: vec![fill_v; g.px.len()],
+        };
+        for y in 0..g.h as i32 {
+            for x in 0..g.w as i32 {
+                let (sx, sy) = (x - dx, y - dy);
+                if sx >= 0 && sy >= 0 && sx < g.w as i32 && sy < g.h as i32 {
+                    out.px[(y as u32 * g.w + x as u32) as usize] =
+                        g.px[(sy as u32 * g.w + sx as u32) as usize];
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn finds_thin_text_after_unaligned_shift() {
+        let shot = text_scene(640, 360);
+        for p in [
+            Point { x: 333, y: 101 },
+            Point { x: 517, y: 223 },
+            Point { x: 30, y: 9 },
+            Point { x: 251, y: 290 },
+        ] {
+            let t = make_target(&shot, p).unwrap();
+            assert_found_near(locate(&shot, &t), p);
+            let (tx, ty) = (p.x - t.anchor[0] as i32, p.y - t.anchor[1] as i32);
+            for (dx, dy) in [(37, 13), (37, -12), (5, 3), (-2, 1)] {
+                // Skip shifts that push part of the template off-screen.
+                if tx + dx < 0 || ty + dy < 0 || tx + dx + 64 > 640 || ty + dy + 64 > 360 {
+                    continue;
+                }
+                let moved = shift(&shot, dx, dy, 242);
+                assert_found_near(
+                    locate(&moved, &t),
+                    Point {
+                        x: p.x + dx,
+                        y: p.y + dy,
+                    },
+                );
+            }
+        }
+    }
+
+    /// A grid of identical "file" icons; one carries `mark`.
+    fn icon_grid(mark: impl Fn(&mut Gray, u32, u32)) -> (Gray, Point) {
+        let mut g = Gray {
+            w: 640,
+            h: 360,
+            px: vec![240; 640 * 360],
+        };
+        let mut target = Point { x: 0, y: 0 };
+        for row in 0..7u32 {
+            for col in 0..14u32 {
+                let (x, y) = (13 + col * 44, 21 + row * 47);
+                fill(&mut g, x, y, 24, 1, 70);
+                fill(&mut g, x, y + 29, 24, 1, 70);
+                fill(&mut g, x, y, 1, 30, 70);
+                fill(&mut g, x + 23, y, 1, 30, 70);
+                text(&mut g, x + 3, y + 36, "file", 40);
+                if (row, col) == (4, 9) {
+                    mark(&mut g, x, y);
+                    target = Point {
+                        x: x as i32 + 12,
+                        y: y as i32 + 15,
+                    };
+                }
+            }
+        }
+        (g, target)
+    }
+
+    fn not_wrongly_found(l: Located, want: Point) {
+        if let Located::Found { point, score } = l {
+            assert!(
+                (point.x - want.x).abs() <= 1 && (point.y - want.y).abs() <= 1,
+                "wrong match at {point:?} (score {score}), want {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_duplicates_never_match_the_wrong_one() {
+        // A tiny mark: the others are near-identical, so Ambiguous is fine,
+        // but a confident match elsewhere is not.
+        let (g, p) = icon_grid(|g, x, y| fill(g, x + 10, y + 12, 3, 3, 20));
+        let t = make_target(&g, p).unwrap();
+        not_wrongly_found(locate(&g, &t), p);
+        not_wrongly_found(
+            locate(&shift(&g, 37, 13, 240), &t),
+            Point {
+                x: p.x + 37,
+                y: p.y + 13,
+            },
+        );
+    }
+
+    #[test]
+    fn distinctive_mark_is_found_among_near_duplicates() {
+        // A clearly different icon body: must be found exactly.
+        let (g, p) = icon_grid(|g, x, y| {
+            text(g, x + 3, y + 8, "dvd", 15);
+            text(g, x + 3, y + 17, "now", 15);
+        });
+        let t = make_target(&g, p).unwrap();
+        assert_found_near(locate(&g, &t), p);
+        assert_found_near(
+            locate(&shift(&g, 37, 13, 240), &t),
+            Point {
+                x: p.x + 37,
+                y: p.y + 13,
+            },
+        );
+    }
+
+    #[test]
+    fn plain_duplicates_are_ambiguous() {
+        let (g, p) = icon_grid(|_, _, _| {});
+        let t = make_target(&g, p).unwrap();
+        assert!(
+            matches!(locate(&g, &t), Located::Ambiguous { .. }),
+            "{:?}",
+            locate(&g, &t)
+        );
+    }
+
+    #[test]
+    fn fine_grained_fallback_on_large_shot_is_bounded() {
+        let mut shot = scene(1280, 720, 8);
+        let mut checker = Gray {
+            w: 64,
+            h: 64,
+            px: vec![0; 64 * 64],
+        };
+        for y in 0..64 {
+            for x in 0..64 {
+                checker.px[(y * 64 + x) as usize] = if (x + y) % 2 == 0 { 30 } else { 220 };
+            }
+        }
+        fill(&mut checker, 20, 20, 9, 9, 128);
+        paste(&mut shot, &checker, 701, 333);
+        let t = make_target(&shot, Point { x: 733, y: 365 }).unwrap();
+        let start = std::time::Instant::now();
+        assert_found_near(locate(&shot, &t), Point { x: 733, y: 365 });
+        // Generous for debug builds; the bound is on positions searched.
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 }
