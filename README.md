@@ -127,11 +127,11 @@ glide setup                      # writes GLIDE_CONFIG or ~/.config/glide/config
 glide setup --config ./my.toml   # another file
 ```
 
-1. Choose a provider: Google Gemini (free tier), Anthropic Claude, any OpenAI-compatible API, or local Ollama.
-2. Accept the suggested model (`gemini-2.5-flash`, `claude-opus-5-5`, `qwen2.5vl:7b`) or type another; OpenAI-compatible APIs ask for the base URL and a model. For Ollama on a machine without a GPU, use `qwen2.5vl:3b` or a cloud model.
-3. Paste the API key. It is not echoed and never printed. Enter keeps a key already saved for the same provider and URL; for Claude, Enter means "use `ant auth login` / `ANTHROPIC_API_KEY`".
+1. Choose a provider: Google Gemini (free tier), xAI Grok, Anthropic Claude, OpenAI or any OpenAI-compatible API, or local Ollama.
+2. Accept the suggested model (`gemini-3-flash-preview`, `grok-4`, `claude-opus-5-5`, `gpt-4.1-mini`, `qwen2.5vl:7b`) or type another; OpenAI-compatible APIs ask for the base URL. For Ollama on a machine without a GPU, use `qwen2.5vl:3b` or a cloud model.
+3. Paste the API key. It is not echoed and never printed. Enter keeps the key already saved for that provider; for Claude, Enter means "use `ant auth login` / `ANTHROPIC_API_KEY`".
 4. Glide sends **one short text-only request** (no screenshot) to check the model and key. If it fails, you are asked whether to save anyway.
-5. Only `[model]` is changed; comments and other sections are kept. The file is written with mode 0600 (owner-only). A saved key is never kept when you switch provider or URL, and `preset = "offline"` is removed when you pick a cloud provider.
+5. Only `[model]` and that provider's entry in `[keys]` change; comments and other sections are kept. The file is written with mode 0600 (owner-only). Keys are saved **per provider** (`[keys] gemini / xai / anthropic / openai`), so switching provider keeps them, and each key is only ever sent to its own provider. A key for another URL (e.g. DeepSeek) is kept in `[model] api_key` and dropped when you switch provider or URL; `preset = "offline"` is removed when you pick a cloud provider.
 
 `glide setup` needs an interactive terminal. `GLIDE_API_KEY` in your environment still overrides the saved key (setup tells you).
 
@@ -145,10 +145,10 @@ glide gui
 
 A small window (egui, OpenGL) with three tabs:
 
-- **Do a task:** type the task, see the provider/model from your config, choose **Dry run** (on by default when the app opens: nothing is clicked or typed, but screenshots still go to the model) and the step limit, then **Go**. **Stop** ends the run after the current step (like Ctrl+C). Each step shows the model's thought (sanitized), the action and the decision/result, next to the latest screenshot the AI saw with its click target marked in red.
+- **Do a task:** type the task, see the provider/model from your config, choose **Dry run** (on by default when the app opens: nothing is clicked or typed, but screenshots still go to the model) and the step limit (**Limit steps**; otherwise dry runs do 1 step and real runs use Settings → Max steps), then **Go**. With a voice build, the 🎤 button next to the task box records you and puts the local transcript into the box (see [Voice](#voice-local-speech-to-text)); it never starts a run by itself. **Stop** ends the run after the current step (like Ctrl+C). Each step shows the model's thought (sanitized), the action and the decision/result, next to the latest screenshot the AI saw with its click target marked in red.
 - **Risky steps are confirmed in the app.** The window comes back and shows the reason and the action first and the model's own words last, labelled untrusted. **Deny is the default:** Enter and Escape deny, keyboard keys can never press Allow, and Allow only counts a mouse click (and only after the question has been visible for 0.6 s). There is no "allow all". Stop or closing the window while a question is open denies it.
 - **Skills:** lists `*.yaml` skills from `~/.config/glide/skills` (your config directory) and `./skills/examples`; pick one, fill in its parameters and **Go** (with its own Dry run switch). Replays use the same policy, confirmations and audit log as `glide run`.
-- **Settings:** provider, model, base URL, API key (masked; leave empty to keep the saved one), accessibility tree on/off (`[gui] a11y`) and max steps (`[safety] max_steps`). **Test** sends one short text request; **Save** uses the same owner-only writer as `glide setup`.
+- **Settings:** a list of providers (Google Gemini, xAI Grok, Anthropic Claude, OpenAI, Local Ollama), each with a masked key field (leave empty to keep the saved one; **Remove** deletes it), a **Test** button (one short text request to that provider only) and a link to get a key; pick **Use this provider** and set its model (and base URL for OpenAI-compatible / Ollama). Keys are stored per provider in `[keys]`, so switching keeps them. Also accessibility tree on/off (`[gui] a11y`) and max steps (`[safety] max_steps`). **Save** uses the same owner-only writer as `glide setup`.
 
 Every run is written to the audit log, as with `glide do`.
 
@@ -156,7 +156,7 @@ Every run is written to the audit log, as with `glide do`.
 
 - **Locked during runs:** while a run is going, every control except **Stop** is disabled (tabs, task box, Skills, Settings), so even if the AI sees or clicks Glide's window nothing happens.
 - **Windows, macOS, X11:** before the first screenshot Glide minimizes its window and waits until the system reports it minimized; if it is still visible after 1 s, the run stops ("Glide couldn't hide its window; stopping so the AI doesn't act on it"). For a risky step the window is restored (without taking keyboard focus) and flashes in the taskbar; after your answer it minimizes again before the step runs.
-- **Wayland:** apps can't tell whether they are minimized, so Glide does **not** minimize there and relies on the lock. When a risky step waits, the taskbar/dock asks for attention and a desktop notification says "Glide needs your approval".
+- **Wayland** (detected from `WAYLAND_DISPLAY` or `XDG_SESSION_TYPE=wayland`): apps can't tell whether they are minimized, so Glide does **not** minimize there and relies on the lock. When a risky step waits, the taskbar/dock asks for attention and a desktop notification says "Glide needs your approval".
 - **Keyboard focus after you answer:** clicking Allow or Deny moves keyboard focus. The step you allowed runs as shown; after that, Glide refuses key presses and typing that aren't aimed at a point and tells the model "Focus may have changed; click the field or window you want first.", until it clicks something.
 - The task also tells the model "The Glide window is not part of the task." In a dry run the window stays visible (the model may see it).
 - `glide gui` takes no `--provider`/`--model` flags: it always uses your config (edit it in Settings). Closing the window stops a run and waits up to 5 s for the current step to finish.
@@ -245,7 +245,10 @@ OPENAI_API_KEY=... glide do "..." --provider openai --model <vision-model>
 GLIDE_API_KEY=... glide do "..." --provider openai --base-url https://api.deepseek.com/v1 --model <model>
 
 # Gemini (GEMINI_API_KEY is only sent to the default Gemini endpoint)
-GEMINI_API_KEY=... glide do "..." --provider gemini --model <gemini-model>
+GEMINI_API_KEY=... glide do "..." --provider gemini --model gemini-3-flash-preview
+
+# xAI Grok (OpenAI-compatible; XAI_API_KEY is only sent to api.x.ai)
+XAI_API_KEY=... glide do "..." --provider openai --base-url https://api.x.ai/v1 --model grok-4
 
 # Show the first step it would take (screenshot is still sent to the model; nothing is clicked)
 glide --dry-run do "..."
@@ -253,7 +256,15 @@ glide --dry-run do "..."
 
 Gemini points most accurately in its native coordinates (0–1000, normalized to the screenshot), so Glide asks Gemini for those and converts them to pixels automatically; other providers are asked for pixels. Nothing to configure.
 
-`GLIDE_API_KEY` is a key for whichever provider you chose. It takes precedence over `api_key` in the config file, which takes precedence over the provider's own variable (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`).
+| Provider | Config | Default model | Key (saved in `[keys]`) | Env var (own host only) |
+|---|---|---|---|---|
+| Google Gemini | `provider = "gemini"` | `gemini-3-flash-preview` | `gemini` ([get one](https://aistudio.google.com/apikey)) | `GEMINI_API_KEY` |
+| xAI Grok | `provider = "openai"`, `base_url = "https://api.x.ai/v1"` | `grok-4` | `xai` | `XAI_API_KEY` |
+| Anthropic Claude | `provider = "anthropic"` | `claude-opus-5-5` | `anthropic` | `ANTHROPIC_API_KEY` / `ant auth login` |
+| OpenAI | `provider = "openai"` | `gpt-4.1-mini` | `openai` | `OPENAI_API_KEY` |
+| Local Ollama | `provider = "ollama"` | `qwen2.5vl:7b` | none | none |
+
+`GLIDE_API_KEY` is a key for whichever provider you chose. Precedence: `GLIDE_API_KEY` > `[model] api_key` > the `[keys]` entry for the provider's own endpoint > the provider's own variable. A `[keys]` entry or provider variable is only sent to that provider's own host (the xAI key never goes to api.openai.com, and vice versa).
 
 With a cloud provider, each step's screenshot is sent to that provider. Use Ollama to keep everything local.
 
@@ -275,6 +286,12 @@ provider = "anthropic"   # ollama | openai | anthropic | gemini
 # model = "claude-opus-5-5"
 # base_url = "..."
 # preset = "offline"     # local Ollama only, nothing leaves this machine (see "Offline mode")
+
+[keys]                   # one key per provider (glide setup / Settings write these; file is 0600)
+# gemini = "..."
+# xai = "..."
+# anthropic = "..."
+# openai = "..."
 
 [safety]
 max_steps = 30
@@ -425,11 +442,13 @@ glide voice transcribe note.wav
 glide voice devices       # pick a microphone with --device <part of its name>
 ```
 
+**In the desktop app:** click 🎤 next to the task box, speak, click again (it also stops at `max_seconds`, or on silence with `auto_stop`). The text is transcribed locally and put into the task box (appended on a new line if you already typed something), so you can edit it and press **Go** yourself: voice never starts a run. **Cancel** discards the recording. Settings shows the voice model and whether it's installed. Without the `voice` feature the button is greyed out.
+
 Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you type the task yourself (it's shown again as `Task: "..."` and asked again). On Linux and macOS, anything typed before a question appears is discarded (on Windows, finish or clear any half-typed line first), and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
 
 Microphone permissions: macOS asks the first time (for your terminal app). Windows: Settings → Privacy & security → Microphone → "Let desktop apps access your microphone". Linux: PipeWire and PulseAudio work through their ALSA plugins.
 
-Privacy: the microphone opens only after you press Enter, and `● recording` is shown while it's open. Audio stays in memory, is dropped right after transcription, and is never written to disk or sent anywhere. Only the confirmed task text is audited.
+Privacy: the microphone opens only after you press Enter (or click 🎤 in the app), and `● recording` is shown while it's open. Audio stays in memory, is dropped right after transcription, and is never written to disk or sent anywhere. Only the confirmed task text is audited.
 
 ## Offline mode
 

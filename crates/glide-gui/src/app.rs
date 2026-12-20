@@ -3,11 +3,13 @@
 use crate::confirm::ConfirmPrompt;
 use crate::host::{Host, ProviderKind, Settings};
 use crate::run::{
-    controls_enabled, effective_max_steps, start_skill, start_task, stop_enabled, Notify, Phase,
-    RunState, SkillRequest, TaskRequest, WindowCmd, WorkerOptions,
+    controls_enabled, effective_max_steps, start_skill, start_task, steps_hint, stop_enabled,
+    Notify, Phase, RunState, SkillRequest, TaskRequest, WindowCmd, WorkerOptions,
+    DEFAULT_STEP_LIMIT, RISKY_HINT,
 };
 use crate::settings::{SettingsForm, MAX_STEPS_LIMIT};
 use crate::skills::{build_args, discover, initial_values, SkillEntry};
+use crate::voice::{default_deps, mic_button, VoicePhase, VoiceSetup, VoiceState, VOICE_BUILT};
 use eframe::egui;
 use glide_capture::Frame;
 use std::collections::BTreeMap;
@@ -42,6 +44,10 @@ pub struct GlideApp {
     custom_steps: bool,
     max_steps: u32,
     start_error: Option<String>,
+    /// 🎤 voice input into the task box.
+    voice: VoiceState,
+    /// `[voice]` settings (refreshed on every 🎤 click and settings reload).
+    voice_setup: Result<VoiceSetup, String>,
     run: RunState,
     /// The thumbnail texture and the `RunState::shot_seq` it shows.
     shot_tex: Option<(u64, egui::TextureHandle)>,
@@ -64,6 +70,7 @@ impl GlideApp {
         let settings = host.settings();
         let skills = discover(&host.skill_dirs());
         let form = settings.as_ref().ok().map(SettingsForm::from_settings);
+        let voice_setup = host.voice_setup();
         GlideApp {
             host,
             notify,
@@ -72,8 +79,10 @@ impl GlideApp {
             task: String::new(),
             dry_run: true,
             custom_steps: false,
-            max_steps: 5,
+            max_steps: DEFAULT_STEP_LIMIT,
             start_error: None,
+            voice: VoiceState::default(),
+            voice_setup,
             run: RunState::default(),
             shot_tex: None,
             exit,
@@ -104,6 +113,76 @@ impl GlideApp {
     fn reload_settings(&mut self) {
         self.settings = self.host.settings();
         self.form = self.settings.as_ref().ok().map(SettingsForm::from_settings);
+        self.voice_setup = self.host.voice_setup();
+    }
+
+    /// 🎤 clicked: start recording, or stop it.
+    fn mic_clicked(&mut self) {
+        match self.voice.phase() {
+            VoicePhase::Recording => self.voice.stop(),
+            VoicePhase::Transcribing => {}
+            VoicePhase::Idle => {
+                self.voice_setup = self.host.voice_setup();
+                let setup = match &self.voice_setup {
+                    Ok(s) => s.clone(),
+                    Err(e) => return self.voice.fail(format!("Voice input: {e}")),
+                };
+                match default_deps() {
+                    Some(deps) => self.voice.start(setup, deps, self.notify.clone()),
+                    None => self.voice.fail(crate::voice::NO_VOICE_TOOLTIP.into()),
+                }
+            }
+        }
+    }
+
+    fn mic_ui(&mut self, ui: &mut egui::Ui) {
+        let unlocked = controls_enabled(self.run.phase);
+        let b = mic_button(VOICE_BUILT, unlocked, self.voice.phase());
+        let mut text = egui::RichText::new(b.label).size(20.0);
+        if self.voice.phase() == VoicePhase::Recording {
+            text = text.color(egui::Color32::from_rgb(220, 40, 40));
+        }
+        let resp = ui
+            .add_enabled(
+                b.enabled,
+                egui::Button::new(text).min_size([44.0, 44.0].into()),
+            )
+            .on_hover_text(b.tooltip)
+            .on_disabled_hover_text(b.tooltip);
+        if resp.clicked() {
+            self.mic_clicked();
+        }
+    }
+
+    /// The line under the task box: recording / transcribing / an error.
+    fn voice_status(&mut self, ui: &mut egui::Ui) {
+        match self.voice.phase() {
+            VoicePhase::Idle => {
+                if let Some(e) = &self.voice.error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+            }
+            phase => {
+                ui.horizontal(|ui| {
+                    if phase == VoicePhase::Recording {
+                        let max = self.voice_setup.as_ref().map_or(30, |s| s.max_seconds);
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 40, 40),
+                            format!(
+                                "● Recording… click to stop ({} s, stops by itself at {max} s)",
+                                self.voice.elapsed_secs()
+                            ),
+                        );
+                    } else {
+                        ui.spinner();
+                        ui.label("Transcribing… (on this computer)");
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.voice.cancel();
+                    }
+                });
+            }
+        }
     }
 
     fn start_task(&mut self) {
@@ -196,13 +275,14 @@ impl GlideApp {
     fn run_controls(&mut self, ui: &mut egui::Ui, start: impl FnOnce(&mut GlideApp)) {
         if ui
             .add_enabled(
-                controls_enabled(self.run.phase),
+                controls_enabled(self.run.phase) && !self.voice.busy(),
                 egui::Button::new("▶ Go").min_size([80.0, 28.0].into()),
             )
             .clicked()
         {
             start(self);
         }
+        ui.weak(RISKY_HINT);
         if let Some(e) = &self.start_error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
@@ -241,28 +321,27 @@ impl GlideApp {
         self.model_line(ui);
         ui.add_space(4.0);
         ui.label("What should Glide do?");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.task)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text("e.g. open the calculator and compute 12*34"),
-        );
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - 56.0).max(120.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.task)
+                    .desired_rows(3)
+                    .desired_width(w)
+                    .hint_text("e.g. open the calculator and compute 12*34"),
+            );
+            self.mic_ui(ui);
+        });
+        self.voice_status(ui);
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.dry_run, "Dry run (nothing is clicked or typed)");
             ui.separator();
-            ui.checkbox(&mut self.custom_steps, "Max steps");
-            ui.add_enabled(
-                self.custom_steps,
-                egui::DragValue::new(&mut self.max_steps).range(1..=MAX_STEPS_LIMIT),
-            );
-            if !self.custom_steps {
-                let n = self
-                    .settings
-                    .as_ref()
-                    .map(|s| effective_max_steps(self.dry_run, None, s.max_steps))
-                    .unwrap_or(1);
-                ui.weak(format!("({n})"));
+            ui.checkbox(&mut self.custom_steps, "Limit steps")
+                .on_hover_text("Stop after this many steps (tick to choose the number)");
+            if self.custom_steps {
+                ui.add(egui::DragValue::new(&mut self.max_steps).range(1..=MAX_STEPS_LIMIT));
             }
+            let configured = self.settings.as_ref().map_or(1, |s| s.max_steps);
+            ui.weak(steps_hint(self.dry_run, self.custom_steps, configured));
         });
         if self.dry_run {
             ui.weak("Dry run: screenshots are still sent to the model.");
@@ -286,6 +365,9 @@ impl GlideApp {
         }
         if let Some(end) = &self.run.end {
             ui.label(egui::RichText::new(end.message()).strong());
+        }
+        if let Some(note) = self.run.approval_note() {
+            ui.label(note);
         }
         let shot = self.run.latest_shot.clone();
         ui.columns(if shot.is_some() { 2 } else { 1 }, |cols| {
@@ -432,52 +514,125 @@ impl GlideApp {
         if !saved {
             self.form = Some(form);
         }
+        ui.separator();
+        self.voice_info(ui);
+    }
+
+    /// Read-only: the voice model in use and whether it is installed.
+    fn voice_info(&self, ui: &mut egui::Ui) {
+        ui.strong("Voice input (🎤)");
+        if !VOICE_BUILT {
+            ui.weak(crate::voice::NO_VOICE_TOOLTIP);
+        }
+        match &self.voice_setup {
+            Ok(v) => {
+                let state = if v.installed {
+                    "installed"
+                } else {
+                    "not installed"
+                };
+                ui.label(format!("Model: {} ({state})", v.model));
+                ui.weak(format!(
+                    "Language: {} · max {} s{} · transcribed on this computer, audio is never saved",
+                    v.language.as_deref().unwrap_or("auto"),
+                    v.max_seconds,
+                    if v.auto_stop { " · stops on silence" } else { "" }
+                ));
+                if !v.installed {
+                    ui.label("Install it once (downloads the model) with:");
+                    ui.monospace(v.download_command());
+                }
+            }
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+        }
     }
 
     /// Draws the form; returns true if it was saved (and the form reloaded).
     fn settings_form_ui(&mut self, ui: &mut egui::Ui, form: &mut SettingsForm) -> bool {
         let mut saved = false;
         let mut provider = form.provider;
-        egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
-            ui.label("Provider");
-            egui::ComboBox::from_id_salt("provider")
-                .selected_text(provider.label())
-                .show_ui(ui, |ui| {
-                    for p in ProviderKind::ALL {
-                        ui.selectable_value(&mut provider, p, p.label());
+        let mut test_row = None;
+        let testing = self.testing.is_some();
+        ui.strong("AI provider");
+        ui.weak("Keys are saved per provider (owner-only config file) and only ever sent to that provider.");
+        egui::Grid::new("providers")
+            .num_columns(4)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for k in ProviderKind::ALL {
+                    ui.radio_value(&mut provider, k, k.label())
+                        .on_hover_text("Use this provider");
+                    if k.takes_key() {
+                        let usable = form.saved_key_usable_for(k);
+                        let hint = if usable {
+                            "saved (leave empty to keep)"
+                        } else {
+                            "paste your key"
+                        };
+                        if let Some(e) = form.keys.get_mut(&k) {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut e.key)
+                                    .password(true)
+                                    .desired_width(220.0)
+                                    .hint_text(hint),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!testing, egui::Button::new("Test"))
+                                    .on_hover_text("Sends one short text request to this provider only (no screenshot)")
+                                    .clicked()
+                                {
+                                    test_row = Some(k);
+                                }
+                                if usable {
+                                    ui.checkbox(&mut e.clear, "Remove");
+                                }
+                            });
+                        } else {
+                            ui.label("");
+                            ui.label("");
+                        }
+                        match k.key_url() {
+                            Some(url) => {
+                                ui.hyperlink_to("get a key", url);
+                            }
+                            None => {
+                                ui.label("");
+                            }
+                        }
+                    } else {
+                        ui.weak("no key needed");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!testing, egui::Button::new("Test"))
+                                .clicked()
+                            {
+                                test_row = Some(k);
+                            }
+                        });
+                        ui.label("");
                     }
-                });
-            ui.end_row();
-            ui.label("Model");
+                    ui.end_row();
+                }
+            });
+        form.set_provider(provider);
+        ui.add_space(6.0);
+        egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
+            ui.label(format!("Model ({})", form.provider.label()));
             ui.add(
                 egui::TextEdit::singleline(&mut form.model)
                     .hint_text(form.provider.default_model().unwrap_or("required")),
             );
             ui.end_row();
-            ui.label("Base URL");
-            ui.add(
-                egui::TextEdit::singleline(&mut form.base_url)
-                    .hint_text(form.provider.default_base_url()),
-            );
-            ui.end_row();
-            if form.provider.takes_key() {
-                ui.label("API key");
-                let hint = if form.saved_key_usable() {
-                    "saved (leave empty to keep)"
-                } else {
-                    "paste your key"
-                };
+            if form.provider.editable_url() {
+                ui.label("Base URL");
                 ui.add(
-                    egui::TextEdit::singleline(&mut form.key)
-                        .password(true)
-                        .hint_text(hint),
+                    egui::TextEdit::singleline(&mut form.base_url)
+                        .hint_text(form.provider.default_base_url()),
                 );
                 ui.end_row();
-                if form.saved_key_usable() {
-                    ui.label("");
-                    ui.checkbox(&mut form.clear_key, "Remove the saved key");
-                    ui.end_row();
-                }
             }
             ui.label("Accessibility tree");
             ui.checkbox(
@@ -489,35 +644,34 @@ impl GlideApp {
             ui.add(egui::DragValue::new(&mut form.max_steps).range(1..=MAX_STEPS_LIMIT));
             ui.end_row();
         });
-        form.set_provider(provider);
         if form.provider == ProviderKind::Ollama {
             ui.weak("No GPU? Local vision models are very slow on CPU: use qwen2.5vl:3b or a cloud model.");
         }
         if self.settings.as_ref().is_ok_and(|s| s.env_key) {
             ui.weak("Note: an API key from the environment (GLIDE_API_KEY etc.) overrides the saved key.");
         }
-        let testing = self.testing.is_some();
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!testing, egui::Button::new("Test"))
-                .on_hover_text("Sends one short text request (no screenshot)")
-                .clicked()
-            {
-                match form.validate() {
-                    Ok(u) => {
-                        let (tx, rx) = channel();
-                        let host = self.host.clone();
-                        let notify = self.notify.clone();
-                        std::thread::spawn(move || {
-                            let _ = tx.send(host.test_model(&u));
-                            notify();
-                        });
-                        self.testing = Some(rx);
-                        self.settings_msg = None;
-                    }
-                    Err(e) => self.settings_msg = Some(Err(e)),
+        if let Some(k) = test_row {
+            match form.test_update(k) {
+                Ok(u) => {
+                    let (tx, rx) = channel();
+                    let host = self.host.clone();
+                    let notify = self.notify.clone();
+                    let label = k.label();
+                    std::thread::spawn(move || {
+                        let r = host
+                            .test_model(&u)
+                            .map(|reply| format!("{label}: OK, the model replied \"{reply}\""))
+                            .map_err(|e| format!("{label}: {e}"));
+                        let _ = tx.send(r);
+                        notify();
+                    });
+                    self.testing = Some(rx);
+                    self.settings_msg = None;
                 }
+                Err(e) => self.settings_msg = Some(Err(e)),
             }
+        }
+        ui.horizontal(|ui| {
             if testing {
                 ui.spinner();
             }
@@ -623,10 +777,14 @@ impl eframe::App for GlideApp {
         for cmd in self.run.poll(minimized) {
             self.window(ctx, cmd);
         }
+        self.voice.poll(&mut self.task);
+        if self.voice.busy() {
+            // Keeps the recording timer fresh.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         if let Some(rx) = &self.testing {
             if let Ok(r) = rx.try_recv() {
-                self.settings_msg =
-                    Some(r.map(|reply| format!("OK: the model replied \"{reply}\"")));
+                self.settings_msg = Some(r);
                 self.testing = None;
             }
         }
@@ -667,6 +825,8 @@ impl eframe::App for GlideApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A recording in progress is discarded (the microphone closes).
+        self.voice.cancel();
         // Closing the window stops the run and denies a pending question; the
         // run's thread is joined (with a timeout) after the window is gone.
         if let Some(t) = self.run.shutdown() {
