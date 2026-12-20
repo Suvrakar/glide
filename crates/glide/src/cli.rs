@@ -72,13 +72,17 @@ pub enum Command {
         force: bool,
     },
     /// Teach a skill by doing the task yourself (X11, Windows, macOS; not Wayland).
-    /// Press Ctrl+Alt+End to finish. Everything you type is saved in the file.
+    /// Press Ctrl+Alt+End to finish (on a Mac keyboard: Ctrl+Option+fn+Right).
+    /// Everything you type is saved in the file.
     Record {
         /// Where to save the skill (YAML).
         path: std::path::PathBuf,
         /// Name for the skill (default: the file name without extension).
         #[arg(long)]
         name: Option<String>,
+        /// Overwrite an existing skill file.
+        #[arg(long)]
+        force: bool,
     },
     /// Run an MCP server on stdio so Claude Code, Codex or Cursor can drive your desktop.
     Mcp {

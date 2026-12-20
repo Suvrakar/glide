@@ -47,8 +47,8 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    if let Command::Record { path, name } = &cli.command {
-        if let Err(e) = run_record(path, name.as_deref()) {
+    if let Command::Record { path, name, force } = &cli.command {
+        if let Err(e) = run_record(cli.dry_run, path, name.as_deref(), *force) {
             eprintln!(
                 "glide: error: {}",
                 glide_safety::sanitize(&format!("{e:#}"), 2000)
@@ -360,17 +360,22 @@ async fn run_do(
 /// not be written: its directory must exist and be writable, and an existing
 /// file is only replaced with `--force`.
 fn check_save_path(path: &std::path::Path, force: bool) -> Result<(), String> {
+    check_output_path("--save", path, force)
+}
+
+/// [`check_save_path`] with the label errors start with (`--save`, `record`).
+fn check_output_path(label: &str, path: &std::path::Path, force: bool) -> Result<(), String> {
     use std::path::Path;
     let shown = path.display();
     if path.file_name().is_none() {
-        return Err(format!("--save {shown}: not a file path"));
+        return Err(format!("{label} {shown}: not a file path"));
     }
     if path.is_dir() {
-        return Err(format!("--save {shown}: is a directory"));
+        return Err(format!("{label} {shown}: is a directory"));
     }
     if path.exists() && !force {
         return Err(format!(
-            "--save {shown}: file already exists (use --force to overwrite)"
+            "{label} {shown}: file already exists (use --force to overwrite)"
         ));
     }
     let parent = match path.parent() {
@@ -379,7 +384,7 @@ fn check_save_path(path: &std::path::Path, force: bool) -> Result<(), String> {
     };
     if !parent.is_dir() {
         return Err(format!(
-            "--save {shown}: directory {} does not exist",
+            "{label} {shown}: directory {} does not exist",
             parent.display()
         ));
     }
@@ -394,7 +399,7 @@ fn check_save_path(path: &std::path::Path, force: bool) -> Result<(), String> {
             Ok(())
         }
         Err(e) => Err(format!(
-            "--save {shown}: cannot write in {}: {e}",
+            "{label} {shown}: cannot write in {}: {e}",
             parent.display()
         )),
     }
@@ -443,12 +448,24 @@ fn saved_message(skill: &glide_skills::Skill, path: &std::path::Path) -> String 
 /// `glide record`: listen to the user's own mouse and keyboard until
 /// Ctrl+Alt+End, then save the demonstration as a skill. Sends no input, so
 /// `--dry-run` changes nothing here.
-fn run_record(path: &std::path::Path, name: Option<&str>) -> Result<()> {
+fn run_record(
+    dry_run: bool,
+    path: &std::path::Path,
+    name: Option<&str>,
+    force: bool,
+) -> Result<()> {
     let kind = backend::detect();
-    // Decided before any listener or capture starts.
-    if let Some(msg) = backend::record_refusal(kind) {
-        eprintln!("glide: {msg}");
-        std::process::exit(2);
+    // All checks are made before any listener or capture starts.
+    let wayland_display = cfg!(target_os = "linux")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let over = std::env::var("GLIDE_BACKEND").ok();
+    match backend::record_gate(dry_run, kind, wayland_display, over.as_deref()) {
+        Err(msg) => {
+            eprintln!("glide: {msg}");
+            std::process::exit(2);
+        }
+        Ok(Some(warning)) => eprintln!("{warning}"),
+        Ok(None) => {}
     }
     let name = skill_name(path, name);
     if name.trim().is_empty() || name.chars().count() > glide_skills::MAX_NAME_CHARS {
@@ -457,9 +474,15 @@ fn run_record(path: &std::path::Path, name: Option<&str>) -> Result<()> {
             glide_skills::MAX_NAME_CHARS
         );
     }
+    check_output_path("record", path, force).map_err(anyhow::Error::msg)?;
     let capturer = backend::open_capturer(kind)?;
     eprintln!("glide: WARNING: everything you type is saved in the skill file; don't type secrets");
-    eprintln!("glide: recording — do the task now, then press Ctrl+Alt+End to finish");
+    let stop = if cfg!(target_os = "macos") {
+        "Ctrl+Option+fn+Right (Ctrl+Alt+End)"
+    } else {
+        "Ctrl+Alt+End"
+    };
+    eprintln!("glide: recording — do the task now, then press {stop} to finish");
     let events = glide_skills::record::listen::record(capturer.as_ref(), |ev| {
         eprintln!("  {}", record_line(ev));
     })?;
@@ -478,6 +501,7 @@ fn record_line(ev: &glide_skills::RawEvent) -> String {
         RawEvent::KeyUp(k) => format!("key up {}", k.name()),
         RawEvent::Text(_) => "typed a character".into(),
         RawEvent::Scroll { dx, dy, x, y } => format!("scroll ({dx}, {dy}) at ({x}, {y})"),
+        RawEvent::Unsupported(why) => format!("refused: {why}"),
     }
 }
 
