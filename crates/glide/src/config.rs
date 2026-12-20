@@ -130,15 +130,31 @@ pub fn dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("dev", "glide", "glide")
 }
 
+/// The config file used when no `--config` is given: `GLIDE_CONFIG` if set
+/// (and non-empty), otherwise `<config dir>/config.toml`.
 pub fn default_config_path() -> Option<PathBuf> {
-    dirs().map(|d| d.config_dir().join("config.toml"))
+    config_path_from(
+        std::env::var_os("GLIDE_CONFIG"),
+        dirs().map(|d| d.config_dir().to_path_buf()),
+    )
+}
+
+fn config_path_from(env: Option<std::ffi::OsString>, dir: Option<PathBuf>) -> Option<PathBuf> {
+    match env.filter(|v| !v.is_empty()) {
+        Some(p) => Some(PathBuf::from(p)),
+        None => dir.map(|d| d.join("config.toml")),
+    }
 }
 
 pub fn load(path: Option<&Path>) -> Result<Config> {
     let (path, required) = match path {
         Some(p) => (p.to_path_buf(), true),
         None => match default_config_path() {
-            Some(p) => (p, false),
+            // An explicit GLIDE_CONFIG must exist, like --config.
+            Some(p) => {
+                let explicit = std::env::var_os("GLIDE_CONFIG").is_some_and(|v| !v.is_empty());
+                (p, explicit)
+            }
             None => return Ok(Config::default()),
         },
     };
@@ -349,6 +365,25 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn glide_config_env_overrides_default_dir() {
+        use std::ffi::OsString;
+        let dir = Some(PathBuf::from("/cfg"));
+        assert_eq!(
+            config_path_from(Some(OsString::from("/x/c.toml")), dir.clone()),
+            Some(PathBuf::from("/x/c.toml"))
+        );
+        assert_eq!(
+            config_path_from(Some(OsString::new()), dir.clone()),
+            Some(PathBuf::from("/cfg/config.toml"))
+        );
+        assert_eq!(
+            config_path_from(None, dir),
+            Some(PathBuf::from("/cfg/config.toml"))
+        );
+    }
+
     use super::*;
 
     /// Resolves with an empty environment, so tests never depend on the ambient one.

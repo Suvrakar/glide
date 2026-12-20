@@ -5,7 +5,7 @@
 - `glide voice list | download-model <name> [--force] | transcribe <wav> | devices`. Models (tiny/base/small and `.en` variants, q5_1) are pinned to a fixed Hugging Face commit and SHA-256; `download-model` is the only command that downloads, and models are re-verified before every load.
 - Voice is an opt-in build feature: `cargo install glide-agent --features voice` (needs cmake, a C++ compiler; libasound2-dev on Linux). New crate `glide-voice` (pure-Rust core; `mic` = cpal, `whisper` = whisper-rs).
 - `--offline` (`glide do`, `glide listen`, `glide run`) and `[model] preset = "offline"`: only a loopback Ollama is allowed, checked before any backend, portal or microphone opens.
-- Offline hardening of the Ollama client: proxies ignored, redirects refused, `localhost` pinned to 127.0.0.1.
+- Offline hardening of the Ollama client: proxies ignored, redirects refused, `localhost` pinned to 127.0.0.1 and ::1.
 - New `[voice]` config section.
 - Every run path, including `glide run` healing, builds its model through one `prepare_model` step.
 

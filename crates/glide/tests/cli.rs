@@ -427,12 +427,11 @@ fn listen_requires_tty() {
 fn download_refused_under_offline_preset_before_network() {
     let (mut c, tmp) = isolated("voice-dl-offline");
     std::fs::create_dir_all(tmp.join("config/glide")).unwrap();
-    std::fs::write(
-        tmp.join("config/glide/config.toml"),
-        "[model]\npreset = \"offline\"\n",
-    )
-    .unwrap();
-    c.args(["voice", "download-model", "base"])
+    let cfg = tmp.join("config/glide/config.toml");
+    std::fs::write(&cfg, "[model]\npreset = \"offline\"\n").unwrap();
+    // GLIDE_CONFIG works on every OS (macOS/Windows ignore XDG_CONFIG_HOME).
+    c.env("GLIDE_CONFIG", &cfg)
+        .args(["voice", "download-model", "base"])
         .assert()
         .code(1)
         .stderr(predicate::str::contains("--allow-online"));

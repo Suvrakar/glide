@@ -153,7 +153,7 @@ With a cloud provider, each step's screenshot is sent to that provider. Use Olla
 > [!WARNING]
 > The risk heuristic is not a guarantee. Text on the screen (a web page, an email, a chat) can try to steer the model, and a harmful step that doesn't match the heuristic runs without asking. Watch the first runs, keep `--max-steps` low, use `--dry-run`, and don't run it on screens showing untrusted content with sensitive apps open.
 
-Optional config file at `~/.config/glide/config.toml` (Linux; `glide do --help` shows the flags):
+Optional config file at `~/.config/glide/config.toml` (Linux; `~/Library/Application Support/dev.glide.glide/` on macOS, `%APPDATA%\glide\glide\config\` on Windows), or any path via `GLIDE_CONFIG=/path/to/config.toml` (`glide do --help` shows the flags):
 ```toml
 [model]
 provider = "anthropic"   # ollama | openai | anthropic | gemini
@@ -307,7 +307,7 @@ glide voice transcribe note.wav
 glide voice devices       # pick a microphone with --device <part of its name>
 ```
 
-Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you type the task yourself (it's shown again as `Task: "..."` and asked again). Anything typed before a question appears is discarded, and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
+Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you type the task yourself (it's shown again as `Task: "..."` and asked again). On Linux and macOS, anything typed before a question appears is discarded (on Windows, finish or clear any half-typed line first), and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
 
 Microphone permissions: macOS asks the first time (for your terminal app). Windows: Settings → Privacy & security → Microphone → "Let desktop apps access your microphone". Linux: PipeWire and PulseAudio work through their ALSA plugins.
 

@@ -43,7 +43,7 @@ Other flags: `--voice-model`, `--language en` (or `auto`), `--max-seconds 1-300`
 1. The microphone opens only after you press Enter; `● recording` is shown while it's open.
 2. The audio is transcribed locally, then dropped. It's never written to disk.
 3. Glide shows `Heard: "..."` and asks `Run this task? [y]es / [e]dit / [N]o`. Only `y` runs it. `e` lets you type the task (shown again as `Task: "..."` and asked again). Pressing Enter, anything else, or end of input means no.
-4. Anything typed before a question appears is discarded, so type-ahead can't answer it. There is no `--yes`, and `glide listen` refuses to run without an interactive terminal.
+4. On Linux and macOS, anything typed before a question appears is discarded (on Windows, finish or clear any half-typed line first), so type-ahead can't answer it. There is no `--yes`, and `glide listen` refuses to run without an interactive terminal.
 5. The task then runs exactly like `glide do`: same risky-step confirmations, step limit and audit log. The audit log records only the confirmed text (`[voice] task: ...`).
 
 A transcript is untrusted input, just like a typed task: speech can be misheard, and audio playing nearby can be picked up. Read it before you answer `y`.
