@@ -6,6 +6,7 @@ mod build;
 mod format;
 mod locate;
 mod prescan;
+pub mod record;
 mod replay;
 
 pub use build::skill_from_trace;
@@ -16,4 +17,5 @@ pub use format::{
 };
 pub use locate::{decode_template, encode_template, locate, make_target, Gray, Located};
 pub use prescan::{MAX_FLOW_DEPTH, MAX_INDENT, MAX_LINE_INDICATORS, MAX_YAML_BYTES};
+pub use record::{skill_from_events, RawEvent, Recorded};
 pub use replay::{ReplayError, ReplayOptions, ReplayReport, Replayer, StepOutcome};

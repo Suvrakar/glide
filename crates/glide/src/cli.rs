@@ -66,6 +66,15 @@ pub enum Command {
         #[arg(long, requires = "save")]
         name: Option<String>,
     },
+    /// Teach a skill by doing the task yourself (X11, Windows, macOS; not Wayland).
+    /// Press Ctrl+Alt+End to finish. Everything you type is saved in the file.
+    Record {
+        /// Where to save the skill (YAML).
+        path: std::path::PathBuf,
+        /// Name for the skill (default: the file name without extension).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Run an MCP server on stdio so Claude Code, Codex or Cursor can drive your desktop.
     Mcp {
         /// Maximum input actions per session.
@@ -81,7 +90,10 @@ impl Command {
     /// Converts an input command into an `Action`. `Shot` returns `None`.
     pub fn to_action(&self) -> Result<Option<Action>> {
         Ok(Some(match self {
-            Command::Shot { .. } | Command::Do { .. } | Command::Mcp { .. } => return Ok(None),
+            Command::Shot { .. }
+            | Command::Do { .. }
+            | Command::Record { .. }
+            | Command::Mcp { .. } => return Ok(None),
             Command::Click {
                 x,
                 y,

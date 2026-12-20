@@ -46,3 +46,4 @@ ctrlc = "3"
 embed-manifest = "1.5"
 tokio-util = "0.7"
 rmcp = { version = "3.16", features = ["server", "transport-io", "macros"] }
+rdev = "0.5"

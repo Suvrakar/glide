@@ -22,6 +22,12 @@ glide-models.workspace = true
 glide-safety.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+rdev = { workspace = true, optional = true }
+
+[features]
+default = ["record"]
+# Teach by demonstrating (`glide record`): global input hooks via rdev.
+record = ["dep:rdev"]
 
 [dev-dependencies]
 async-trait.workspace = true

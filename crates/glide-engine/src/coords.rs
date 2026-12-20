@@ -61,6 +61,28 @@ impl ShotMap {
             y: self.origin_y + (phys_y / scale).round() as i32,
         }
     }
+
+    /// Inverse of [`ShotMap::to_screen`]: an input-space point to shot pixels
+    /// (within ±1 px of the original), clamped into the shot.
+    pub fn to_shot(&self, p: Point) -> Point {
+        let scale = self.input_scale as f64;
+        let phys_x = (p.x - self.origin_x) as f64 * scale;
+        let phys_y = (p.y - self.origin_y) as f64 * scale;
+        let sx = (phys_x * self.shot_w as f64 / self.phys_w.max(1) as f64).round() as i64;
+        let sy = (phys_y * self.shot_h as f64 / self.phys_h.max(1) as f64).round() as i64;
+        Point {
+            x: sx.clamp(0, self.shot_w as i64 - 1) as i32,
+            y: sy.clamp(0, self.shot_h as i64 - 1) as i32,
+        }
+    }
+
+    /// Whether an input-space point lies on the screen this map covers.
+    pub fn contains_screen(&self, p: Point) -> bool {
+        let scale = self.input_scale as f64;
+        let phys_x = (p.x as f64 - self.origin_x as f64) * scale;
+        let phys_y = (p.y as f64 - self.origin_y as f64) * scale;
+        phys_x >= 0.0 && phys_y >= 0.0 && phys_x < self.phys_w as f64 && phys_y < self.phys_h as f64
+    }
 }
 
 pub fn map_action(action: &Action, map: &ShotMap) -> Action {
@@ -197,6 +219,43 @@ mod tests {
             m.to_screen(Point { x: 5000, y: -3 }),
             Point { x: 1919, y: 0 }
         );
+    }
+
+    #[test]
+    fn to_shot_inverts_to_screen() {
+        let maps = [
+            map((1280, 720), (1280, 720), (0, 0), 1.0),
+            map((1280, 720), (2560, 1440), (0, 0), 1.0),
+            map((1280, 800), (2560, 1600), (-1440, 0), 2.0),
+            map((1280, 853), (3000, 2000), (100, -50), 1.5),
+            ShotMap::for_input_space(1280, 720, 1920, 1080),
+        ];
+        for m in maps {
+            for (x, y) in [
+                (0, 0),
+                (1, 1),
+                (17, 300),
+                (640, 360),
+                (1279, 719),
+                (1000, 5),
+            ] {
+                let p = Point {
+                    x: x.min(m.shot_w as i32 - 1),
+                    y: y.min(m.shot_h as i32 - 1),
+                };
+                let back = m.to_shot(m.to_screen(p));
+                assert!(
+                    (back.x - p.x).abs() <= 1 && (back.y - p.y).abs() <= 1,
+                    "{m:?}: {p:?} -> {back:?}"
+                );
+            }
+        }
+        // Points off the screen clamp into the shot.
+        let m = map((100, 100), (200, 200), (10, 10), 1.0);
+        assert_eq!(m.to_shot(Point { x: 0, y: 9999 }), Point { x: 0, y: 99 });
+        assert!(m.contains_screen(Point { x: 10, y: 209 }));
+        assert!(!m.contains_screen(Point { x: 9, y: 50 }));
+        assert!(!m.contains_screen(Point { x: 50, y: 210 }));
     }
 
     #[test]

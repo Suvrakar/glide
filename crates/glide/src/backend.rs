@@ -62,6 +62,20 @@ pub fn detect() -> BackendKind {
     }
 }
 
+/// Message `glide record` exits with when recording can't work here: the
+/// global input hooks it needs exist on X11, Windows and macOS only.
+pub const RECORD_UNSUPPORTED: &str =
+    "recording needs X11, Windows or macOS; use `glide do --save` on Wayland";
+
+/// Pure check, made before any listener starts: `Some(message)` if
+/// `glide record` must refuse on this backend.
+pub fn record_refusal(kind: BackendKind) -> Option<&'static str> {
+    match kind {
+        BackendKind::Portal => Some(RECORD_UNSUPPORTED),
+        BackendKind::Native => None,
+    }
+}
+
 /// What a portal session is opened for.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +269,15 @@ mod tests {
         let p = portal_plan(PortalUse::Control, true, None);
         assert_eq!((p.token_file, p.delete_token), (None, false));
         assert!(p.banner.contains("not remembered"), "{}", p.banner);
+    }
+
+    #[test]
+    fn record_refuses_on_wayland_only() {
+        assert_eq!(
+            record_refusal(Portal),
+            Some("recording needs X11, Windows or macOS; use `glide do --save` on Wayland")
+        );
+        assert_eq!(record_refusal(Native), None);
     }
 
     #[test]

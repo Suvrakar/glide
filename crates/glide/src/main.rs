@@ -45,6 +45,17 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    if let Command::Record { path, name } = &cli.command {
+        if let Err(e) = run_record(path, name.as_deref()) {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if let Command::Mcp {
         max_actions,
         max_side,
@@ -327,6 +338,52 @@ async fn run_do(
         }
     }
     Ok(code)
+}
+
+/// `glide record`: listen to the user's own mouse and keyboard until
+/// Ctrl+Alt+End, then save the demonstration as a skill. Sends no input, so
+/// `--dry-run` changes nothing here.
+fn run_record(path: &std::path::Path, name: Option<&str>) -> Result<()> {
+    let kind = backend::detect();
+    // Decided before any listener or capture starts.
+    if let Some(msg) = backend::record_refusal(kind) {
+        eprintln!("glide: {msg}");
+        std::process::exit(2);
+    }
+    let name = skill_name(path, name);
+    if name.trim().is_empty() || name.chars().count() > glide_skills::MAX_NAME_CHARS {
+        bail!(
+            "skill name must be 1-{} characters (use --name)",
+            glide_skills::MAX_NAME_CHARS
+        );
+    }
+    let capturer = backend::open_capturer(kind)?;
+    eprintln!("glide: WARNING: everything you type is saved in the skill file; don't type secrets");
+    eprintln!("glide: recording — do the task now, then press Ctrl+Alt+End to finish");
+    let events = glide_skills::record::listen::record(capturer.as_ref(), |ev| {
+        eprintln!("  {}", record_line(ev));
+    })?;
+    let skill = glide_skills::skill_from_events(&name, "recorded with glide record", &events)?;
+    glide_skills::save(&skill, path)?;
+    eprintln!(
+        "glide: saved skill `{}` ({} steps) to {}",
+        glide_safety::sanitize(&skill.name, 200),
+        skill.steps.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// Progress line for one recorded event. Typed characters are not echoed.
+fn record_line(ev: &glide_skills::RawEvent) -> String {
+    use glide_skills::RawEvent;
+    match ev {
+        RawEvent::Click { x, y, button } => format!("click {button:?} at ({x}, {y})"),
+        RawEvent::KeyDown(k) => format!("key {}", k.name()),
+        RawEvent::KeyUp(k) => format!("key up {}", k.name()),
+        RawEvent::Text(_) => "typed a character".into(),
+        RawEvent::Scroll { dx, dy, x, y } => format!("scroll ({dx}, {dy}) at ({x}, {y})"),
+    }
 }
 
 /// The skill's name: `--name`, else the save path's file name without extension.
