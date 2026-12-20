@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Fix: Gemini clicks were offset; Glide now uses Gemini's native 0–1000 coordinates (prompt, element list and history in 0–1000; replies converted to screenshot pixels right after parsing, in `glide do` and skill healing).
+
 ## Unreleased (v0.6: Voice + Offline)
 - `glide listen`: push-to-talk (Enter, speak, Enter), transcribed locally with whisper.cpp, always shown, and run as a `glide do` task only after an explicit `y` (`e` edits and asks again; type-ahead is discarded; no `--yes`). Flags: `--voice-model`, `--language`, `--max-seconds`, `--auto-stop`, `--device`, plus every `glide do` model flag. The audit log records the confirmed transcript.
 - `glide voice list | download-model <name> [--force] | transcribe <wav> | devices`. Models (tiny/base/small and `.en` variants, q5_1) are pinned to a fixed Hugging Face commit and SHA-256; `download-model` is the only command that downloads, and models are re-verified before every load.

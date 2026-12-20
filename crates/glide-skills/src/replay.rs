@@ -5,8 +5,9 @@ use glide_a11y::A11yProvider;
 use glide_capture::{Capturer, Frame};
 use glide_core::{Action, Point, Target};
 use glide_engine::{
-    audit_targets, confirm_target_line, element_targets_allowed, map_action, parse_reply,
-    resolve_targets, system_prompt, target_note, AgentStep, ShotMap, Touched, MAX_PROMPT_ELEMENTS,
+    action_to_model, audit_targets, confirm_target_line, element_targets_allowed, map_action,
+    parse_reply_in, resolve_targets, system_prompt_for, target_note, ModelStep, ShotMap, Touched,
+    MAX_PROMPT_ELEMENTS,
 };
 use glide_input::InputDriver;
 use glide_models::{Message, ModelProvider, ModelRequest, Part};
@@ -520,7 +521,11 @@ impl Replayer<'_> {
         let png = shot
             .to_png()
             .map_err(|e| format!("healing: screenshot encode failed: {e}"))?;
-        let original = serde_json::to_string(&step.action).unwrap_or_default();
+        // The model reads and answers in its own coordinate space; its reply
+        // is converted back to shot pixels as it is parsed.
+        let space = model.coord_space();
+        let shown = action_to_model(&step.action, space, shot.width, shot.height);
+        let original = serde_json::to_string(&shown).unwrap_or_default();
         // JSON-quoted, so the untrusted intent can't break out of its quotes.
         let intent = serde_json::to_string(&step.intent).unwrap_or_default();
         let text = format!(
@@ -529,14 +534,16 @@ impl Replayer<'_> {
              target is absent."
         );
         let req = ModelRequest {
-            system: system_prompt(shot.width, shot.height),
+            system: system_prompt_for(shot.width, shot.height, false, space),
             messages: vec![Message::user(vec![Part::Text(text), Part::Png(png)])],
         };
         let reply = model
             .complete(&req)
             .await
             .map_err(|e| format!("healing failed: {}", sanitize(&e.to_string(), 300)))?;
-        let AgentStep { thought, action } = parse_reply(&reply)
+        let ModelStep {
+            thought, action, ..
+        } = parse_reply_in(&reply, space, shot.width, shot.height)
             .map_err(|e| format!("healing reply unusable: {}", sanitize(&e.to_string(), 300)))?;
         if let Action::Done { summary } = &action {
             return Err(format!(
@@ -1203,6 +1210,71 @@ mod tests {
             Some(make_target(&current, Point { x: 300, y: 200 }).unwrap())
         );
         assert_eq!(updated.steps[1], s.steps[1]);
+    }
+
+    /// A scripted model pointing in Gemini's normalized 0-1000 space.
+    struct Normalized(Scripted);
+
+    #[async_trait]
+    impl ModelProvider for Normalized {
+        fn name(&self) -> &str {
+            "normalized"
+        }
+        fn coord_space(&self) -> glide_models::CoordSpace {
+            glide_models::CoordSpace::Normalized1000
+        }
+        async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
+            self.0.complete(req).await
+        }
+    }
+
+    #[tokio::test]
+    async fn normalized_model_heals_in_0_1000() {
+        let recorded = scene(640, 360, 98765);
+        let current = scene(640, 360, 1234);
+        let s = skill(vec![click_step(
+            "press OK",
+            &recorded,
+            Point { x: 320, y: 180 },
+        )]);
+        // (469,556) in 0-1000 on a 640x360 shot: 469*639/1000 = 299.7, 556*359/1000 = 199.6.
+        let model = Normalized(Scripted::new(&[&healed_click(469, 556)]));
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(current.clone());
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        let report = run.result.unwrap();
+        assert_eq!(
+            outcomes(&report),
+            vec![StepOutcome::Healed {
+                from: [320, 180],
+                to: [300, 200],
+            }]
+        );
+        assert_eq!(input.performed, vec![click_at(300, 200)]);
+        assert_eq!(
+            report.healed_skill.unwrap().steps[0].action,
+            click_at(300, 200)
+        );
+        // The prompt and the original action are in the model's space.
+        let req = model.0.requests.lock().unwrap()[0].clone();
+        assert!(req.system.contains("0 to 1000"), "{}", req.system);
+        let Part::Text(text) = &req.messages[0].parts[0] else {
+            panic!("expected text first")
+        };
+        // (320,180) shot px is (501,501) in 0-1000.
+        assert!(text.contains("\"x\":501,\"y\":501"), "{text}");
+
+        // Out-of-range normalized points are an unusable reply.
+        let model = Normalized(Scripted::new(&[&healed_click(1001, 5)]));
+        let mut input = RecordingDriver::new();
+        let mut setup = Setup::new(current);
+        setup.model = Some(&model);
+        let (run, _) = setup.run(&mut input, &s).await;
+        assert!(
+            matches!(&run.result.unwrap().steps[0].2, StepOutcome::Failed(m) if m.contains("0-1000")),
+        );
+        assert!(input.performed.is_empty());
     }
 
     #[tokio::test]

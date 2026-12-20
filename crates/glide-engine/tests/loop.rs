@@ -823,3 +823,74 @@ async fn unresolved_element_keeps_no_shot() {
     assert!(h.steps[0].shot.is_none());
     assert!(h.steps[0].shot_action.is_none());
 }
+
+/// A scripted model that points in Gemini's normalized 0-1000 space.
+struct Normalized(Scripted);
+
+#[async_trait]
+impl ModelProvider for Normalized {
+    fn name(&self) -> &str {
+        "normalized"
+    }
+    fn coord_space(&self) -> glide_models::CoordSpace {
+        glide_models::CoordSpace::Normalized1000
+    }
+    async fn complete(&self, req: &ModelRequest) -> Result<String, ModelError> {
+        self.0.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn normalized_model_click_lands_on_the_screen_center() {
+    let center = r#"{"thought":"middle","action":{"type":"click","target":{"kind":"point","x":500,"y":500}}}"#;
+    let model = Normalized(Scripted::new(&[center, DONE]));
+    let mut h = Harness::new(vec![]);
+    assert_eq!(
+        h.run(&model, 10).await.unwrap(),
+        Outcome::Done("all good".into())
+    );
+    // 2560x1440 screen, 1280x720 shot: (500,500) is the center (1280,720) ±1.
+    match &h.input.performed[..] {
+        [Action::Click {
+            target: Target::Point(p),
+            ..
+        }] => assert!((p.x - 1280).abs() <= 1 && (p.y - 720).abs() <= 1, "{p:?}"),
+        other => panic!("expected one click, got {other:?}"),
+    }
+    // The record holds shot pixels; the prompt speaks 0-1000 and the history
+    // shows the model its own coordinates.
+    assert!(matches!(
+        &h.steps[0].action,
+        Action::Click { target: Target::Point(p), .. } if *p == Point { x: 640, y: 360 }
+    ));
+    let reqs = model.0.requests.lock().unwrap();
+    assert!(reqs[0].system.contains("0 to 1000"), "{}", reqs[0].system);
+    let second = first_text(&reqs[1]);
+    assert!(second.contains("\"x\":500,\"y\":500"), "{second}");
+}
+
+#[tokio::test]
+async fn normalized_out_of_range_point_is_reasked_then_errors() {
+    let off = r#"{"action":{"type":"click","target":{"kind":"point","x":1280,"y":360}}}"#;
+    let model = Normalized(Scripted::new(&[off, off]));
+    let mut h = Harness::new(vec![]);
+    let err = h.run(&model, 10).await.unwrap_err();
+    assert!(matches!(err, EngineError::BadModelOutput(m) if m.contains("0-1000")));
+    assert!(h.input.performed.is_empty());
+    let reqs = model.0.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        matches!(reqs[1].messages[0].parts.last(), Some(Part::Text(t)) if t.contains("invalid"))
+    );
+}
+
+#[tokio::test]
+async fn normalized_element_list_is_in_0_1000() {
+    let model = Normalized(Scripted::new(&[DONE]));
+    let mut h = Harness::new(vec![]);
+    h.a11y = Some(FakeProvider::new(settings_tree()));
+    h.run(&model, 10).await.unwrap();
+    let text = first_text(&model.0.requests.lock().unwrap()[0]);
+    // Save's center (100,65) in the 1280x720 shot is (78,90) in 0-1000.
+    assert!(text.contains("\"Save\" at (78,90)"), "{text}");
+}

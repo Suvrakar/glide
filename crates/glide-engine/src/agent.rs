@@ -1,13 +1,13 @@
 use crate::{
-    audit_targets, confirm_target_line, element_lines, element_targets_allowed, map_action,
-    parse_reply, resolve_targets, system_prompt_with, target_note, AgentStep, ShotMap,
+    audit_targets, confirm_target_line, element_lines_in, element_targets_allowed, map_action,
+    parse_reply_in, resolve_targets, system_prompt_for, target_note, ModelStep, ShotMap,
     MAX_PROMPT_ELEMENTS,
 };
 use glide_a11y::{A11yProvider, ElementTree};
 use glide_capture::{Capturer, Frame};
 use glide_core::Action;
 use glide_input::InputDriver;
-use glide_models::{Message, ModelError, ModelProvider, ModelRequest, Part};
+use glide_models::{CoordSpace, Message, ModelError, ModelProvider, ModelRequest, Part};
 use glide_safety::{sanitize, strip_invisible, AuditEntry, AuditLog, Confirmer, Policy, Risk};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -142,6 +142,16 @@ fn is_transient(e: &ModelError) -> bool {
         || matches!(e, ModelError::Api { status, .. } if *status == 429 || *status >= 500)
 }
 
+/// The model's coordinate space and this step's shot size. Replies are
+/// converted from it to shot pixels as soon as they are parsed; the element
+/// list is shown in it.
+#[derive(Debug, Clone, Copy)]
+struct Space {
+    space: CoordSpace,
+    shot_w: u32,
+    shot_h: u32,
+}
+
 /// The element list shown to the model for one step.
 struct ElementList {
     app: String,
@@ -174,14 +184,20 @@ impl Agent<'_> {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    fn task_text(task: &str, history: &[StepRecord], elements: Option<&ElementList>) -> String {
+    /// Each history entry pairs the record (shot pixels) with the action as
+    /// the model wrote it, which is what the model is shown.
+    fn task_text(
+        task: &str,
+        history: &[(StepRecord, Action)],
+        elements: Option<&ElementList>,
+    ) -> String {
         let mut s = format!("Task: {task}\n");
         if history.is_empty() {
             s.push_str("No steps taken yet.\n");
         } else {
             s.push_str("Recent steps (oldest first):\n");
-            for r in history {
-                let action = serde_json::to_string(&r.action).unwrap_or_default();
+            for (r, said) in history {
+                let action = serde_json::to_string(said).unwrap_or_default();
                 s.push_str(&format!(
                     "{}. {} -> {} [{}; {}]\n",
                     r.step, r.thought, action, r.decision, r.result
@@ -210,14 +226,16 @@ impl Agent<'_> {
         system: &str,
         text: String,
         png: Vec<u8>,
-    ) -> Result<AgentStep, EngineError> {
+        space: Space,
+    ) -> Result<ModelStep, EngineError> {
+        let parse = |reply: &str| parse_reply_in(reply, space.space, space.shot_w, space.shot_h);
         let mut parts = vec![Part::Text(text), Part::Png(png)];
         let req = ModelRequest {
             system: system.to_string(),
             messages: vec![Message::user(parts.clone())],
         };
         let reply = self.complete(&req).await?;
-        match parse_reply(&reply) {
+        match parse(&reply) {
             Ok(step) => Ok(step),
             Err(first) => {
                 parts.push(Part::Text(format!(
@@ -228,7 +246,7 @@ impl Agent<'_> {
                     messages: vec![Message::user(parts)],
                 };
                 let reply = self.complete(&req).await?;
-                parse_reply(&reply).map_err(|e| EngineError::BadModelOutput(e.to_string()))
+                parse(&reply).map_err(|e| EngineError::BadModelOutput(e.to_string()))
             }
         }
     }
@@ -302,7 +320,7 @@ impl Agent<'_> {
     }
 
     pub async fn run(&mut self, task: &str) -> Result<Outcome, EngineError> {
-        let mut history: Vec<StepRecord> = Vec::new();
+        let mut history: Vec<(StepRecord, Action)> = Vec::new();
         let mut a11y_warned = false;
         for step in 1..=self.options.max_steps {
             if self.cancelled() {
@@ -328,8 +346,13 @@ impl Agent<'_> {
             );
             // Where positions can't be trusted the list is not shown at all:
             // the tree is only used to check what a point lands on.
+            let space = Space {
+                space: self.model.coord_space(),
+                shot_w: shot.width,
+                shot_h: shot.height,
+            };
             let elements = tree.as_ref().filter(|_| targets_ok).map(|t| {
-                let lines = element_lines(t, &map, self.options.max_elements);
+                let lines = element_lines_in(t, &map, self.options.max_elements, space.space);
                 ElementList {
                     app: t.app.clone(),
                     truncated: t.truncated || lines.len() < t.elements.len(),
@@ -337,10 +360,16 @@ impl Agent<'_> {
                 }
             });
             let elements = elements.filter(|l| !l.lines.is_empty());
-            let system = system_prompt_with(shot.width, shot.height, elements.is_some());
+            let system =
+                system_prompt_for(shot.width, shot.height, elements.is_some(), space.space);
             let start = history.len().saturating_sub(self.options.history);
             let text = Self::task_text(task, &history[start..], elements.as_ref());
-            let AgentStep { thought, action } = match self.ask(&system, text, png).await {
+            // From here on every point is in shot pixels.
+            let ModelStep {
+                thought,
+                action,
+                said,
+            } = match self.ask(&system, text, png, space).await {
                 Ok(s) => s,
                 Err(e) => return Err(self.fail(step, e)),
             };
@@ -365,7 +394,7 @@ impl Agent<'_> {
                             "not executed",
                             &format!("error: {e}"),
                         );
-                        history.push(rec.clone());
+                        history.push((rec.clone(), said.clone()));
                         self.report(rec, "unresolved target");
                         continue;
                     }
@@ -444,7 +473,7 @@ impl Agent<'_> {
                 shot: kept,
                 shot_action: has_target.then_some(resolved),
             };
-            history.push(rec.clone());
+            history.push((rec.clone(), said.clone()));
             self.report(rec, &risk_label);
         }
         Ok(Outcome::MaxSteps)

@@ -21,6 +21,8 @@ GLIDE_API_KEY=... glide do "..." --provider openai --base-url https://api.deepse
 GEMINI_API_KEY=... glide do "..." --provider gemini --model <gemini-model>
 ```
 
+Gemini points most accurately in its native coordinates (0–1000, normalized to the screenshot), so Glide asks Gemini for those and converts them to pixels automatically; other providers are asked for pixels. Nothing to configure.
+
 ### API keys
 
 `GLIDE_API_KEY` is a key for whichever provider you chose. Precedence:
