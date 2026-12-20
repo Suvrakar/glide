@@ -127,6 +127,8 @@ fn has_point(action: &Action) -> bool {
 
 impl Worker {
     fn screenshot(&mut self, max_side: u32) -> Result<Shot, String> {
+        // A failed capture must not leave a stale map behind.
+        self.map = None;
         let screen = self
             .d
             .capturer
@@ -150,7 +152,7 @@ impl Worker {
         self.step += 1;
         let entry = AuditEntry {
             step: self.step,
-            thought: format!("[mcp] {intent}"),
+            thought: format!("[mcp] {}", sanitize(intent, 500)),
             action: Some(action.clone()),
             risk: risk.to_string(),
             decision: decision.to_string(),
@@ -190,9 +192,12 @@ impl Worker {
                 return Err(format!("denied: {r}"));
             }
             Risk::Confirm(r) => {
-                let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
+                // Intent first: the dialog truncates at 600 chars, so a long
+                // action must never push the intent out of view.
                 let said = sanitize(intent, 200);
-                let q = format!("{r}\n   action: {json}\n   requested by MCP client: {said}");
+                let json = strip_invisible(&serde_json::to_string(&action).unwrap_or_default());
+                let json = sanitize(&json, 300);
+                let q = format!("{r}\n   requested by MCP client: {said}\n   action: {json}");
                 if !self.d.confirmer.confirm(&q) {
                     self.audit(intent, &action, &label, "declined", "not executed");
                     return Err("declined by user".into());
@@ -236,57 +241,10 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{click, setup, setup_with, FlakyCapturer};
     use glide_capture::FakeCapturer;
-    use glide_core::{Key, Point, Target};
-    use glide_input::InputError;
-    use glide_safety::ScriptedConfirmer;
-    use std::sync::{Arc, Mutex};
-
-    struct SharedDriver(Arc<Mutex<Vec<Action>>>);
-    impl InputDriver for SharedDriver {
-        fn perform(&mut self, a: &Action) -> Result<(), InputError> {
-            self.0.lock().unwrap().push(a.clone());
-            Ok(())
-        }
-    }
-
-    struct SharedConfirmer(Arc<Mutex<ScriptedConfirmer>>);
-    impl Confirmer for SharedConfirmer {
-        fn confirm(&mut self, q: &str) -> bool {
-            self.0.lock().unwrap().confirm(q)
-        }
-    }
-
-    type Rig = (
-        WorkerHandle,
-        Arc<Mutex<Vec<Action>>>,
-        Arc<Mutex<ScriptedConfirmer>>,
-    );
-
-    fn setup(answers: Vec<bool>, max_actions: u32) -> Rig {
-        let rec = Arc::new(Mutex::new(Vec::new()));
-        let conf = Arc::new(Mutex::new(ScriptedConfirmer::new(answers)));
-        let (r, c) = (rec.clone(), conf.clone());
-        let h = WorkerHandle::spawn(WorkerConfig { max_actions }, move || {
-            Ok(Desktop {
-                capturer: Box::new(FakeCapturer::solid(2560, 1440)),
-                input: Box::new(SharedDriver(r)),
-                policy: Policy::default(),
-                confirmer: Box::new(SharedConfirmer(c)),
-                audit: None,
-            })
-        })
-        .unwrap();
-        (h, rec, conf)
-    }
-
-    fn click(x: i32, y: i32) -> Action {
-        Action::Click {
-            target: Target::Point(Point { x, y }),
-            button: Default::default(),
-            count: 1,
-        }
-    }
+    use glide_core::Key;
+    use std::cell::Cell;
 
     #[test]
     fn act_before_screenshot_errors() {
@@ -353,5 +311,64 @@ mod tests {
             .unwrap();
         assert_eq!(h.screenshot(1280).err().unwrap(), "no display");
         assert_eq!(h.act("x".into(), click(1, 1)).unwrap_err(), "no display");
+    }
+
+    #[test]
+    fn long_type_keeps_intent_in_question() {
+        let (h, _, conf) = setup(vec![false], 10);
+        let a = Action::Type {
+            text: "x".repeat(2000),
+        };
+        // "send" in the intent forces a confirmation.
+        let _ = h.act("type the message to send".into(), a);
+        let asked = conf.lock().unwrap().asked.clone();
+        assert_eq!(asked.len(), 1, "expected a confirmation");
+        assert!(asked[0].contains("requested by MCP client"), "{}", asked[0]);
+        assert!(asked[0].chars().count() < 600, "{}", asked[0].len());
+        let r = asked[0].find("requested by MCP client").unwrap();
+        let a = asked[0].find("action:").unwrap();
+        assert!(r < a, "intent must come before the action");
+    }
+
+    #[test]
+    fn failed_screenshot_clears_map() {
+        let (h, rec, _) = setup_with(vec![], 10, || {
+            Box::new(FlakyCapturer {
+                inner: FakeCapturer::solid(2560, 1440),
+                calls: Cell::new(0),
+                fail_on: 2,
+            })
+        });
+        h.screenshot(1280).unwrap();
+        assert!(h.screenshot(1280).is_err());
+        let e = h.act("click the box".into(), click(1, 1)).unwrap_err();
+        assert_eq!(e, "call screenshot first");
+        assert!(rec.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn audit_thought_is_sanitized_and_capped() {
+        let dir = std::env::temp_dir().join(format!("glide-mcp-audit-{}", std::process::id()));
+        let log = AuditLog::create(&dir).unwrap();
+        let path = log.path().to_path_buf();
+        let h = WorkerHandle::spawn(WorkerConfig { max_actions: 10 }, move || {
+            Ok(Desktop {
+                capturer: Box::new(FakeCapturer::solid(64, 64)),
+                input: Box::new(crate::testkit::SharedDriver(Default::default())),
+                policy: Policy::default(),
+                confirmer: Box::new(glide_safety::ScriptedConfirmer::new(vec![])),
+                audit: Some(log),
+            })
+        })
+        .unwrap();
+        let intent = format!("a\u{202e}b\n{}", "z".repeat(1000));
+        h.act(intent, Action::Wait { ms: 0 }).unwrap();
+        drop(h);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let thought = v["thought"].as_str().unwrap();
+        assert!(thought.starts_with("[mcp] ab "), "{thought}");
+        assert!(thought.chars().count() <= 6 + 500 + 1, "{}", thought.len());
     }
 }
