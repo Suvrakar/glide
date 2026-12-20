@@ -1791,6 +1791,7 @@ dependencies = [
  "glide-capture",
  "glide-core",
  "glide-engine",
+ "glide-gui",
  "glide-input",
  "glide-mcp",
  "glide-models",

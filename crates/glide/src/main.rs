@@ -1,6 +1,8 @@
 mod backend;
 mod cli;
 mod config;
+#[cfg(feature = "gui")]
+mod gui_host;
 mod setup;
 mod voice_cmd;
 
@@ -11,6 +13,17 @@ use cli::{Cli, Command};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Command::Gui = &cli.command {
+        if let Err(e) = run_gui(cli.dry_run) {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     if let Command::Setup { config } = &cli.command {
         match run_setup_cmd(config.as_deref()) {
@@ -208,6 +221,20 @@ async fn main() -> Result<()> {
     let (_capturer, mut input) = backend::open_backend(kind, remember)?;
     input.perform(&action)?;
     Ok(())
+}
+
+/// `glide gui`: the desktop app. Runs until its window is closed.
+#[cfg(feature = "gui")]
+fn run_gui(dry_run: bool) -> Result<()> {
+    if dry_run {
+        bail!("glide gui has its own Dry run switch; run it without --dry-run");
+    }
+    glide_gui::run(std::sync::Arc::new(gui_host::CliHost)).map_err(anyhow::Error::msg)
+}
+
+#[cfg(not(feature = "gui"))]
+fn run_gui(_dry_run: bool) -> Result<()> {
+    bail!("this glide was built without the desktop app; reinstall with the default features (`cargo install glide-agent`)")
 }
 
 /// `glide setup`: interactive only (the key is typed, hidden, at a terminal).

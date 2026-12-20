@@ -37,14 +37,15 @@ directories.workspace = true
 ctrlc.workspace = true
 rpassword.workspace = true
 toml_edit.workspace = true
+glide-gui = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["gui"]
 # `glide listen` / `glide voice transcribe|devices`: real microphone (cpal) and
 # local whisper.cpp. Needs cmake and a C++ compiler; libasound2-dev on Linux.
 voice = ["glide-voice/mic", "glide-voice/whisper"]
-# `glide gui`: the desktop app.
-gui = []
+# `glide gui`: the desktop app (egui, OpenGL). On by default.
+gui = ["dep:glide-gui"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 glide-portal.workspace = true

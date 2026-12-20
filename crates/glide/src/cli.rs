@@ -15,6 +15,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Open the desktop app: do a task, confirm risky steps, replay skills, settings.
+    Gui,
     /// First-time setup: choose a provider and model, enter the API key
     /// (hidden), test it and save it to the config file (owner-only).
     Setup {
@@ -214,7 +216,8 @@ impl Command {
             | Command::Listen { .. }
             | Command::Voice { .. }
             | Command::Mcp { .. }
-            | Command::Setup { .. } => return Ok(None),
+            | Command::Setup { .. }
+            | Command::Gui => return Ok(None),
             Command::Click {
                 x,
                 y,
