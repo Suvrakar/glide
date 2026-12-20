@@ -155,10 +155,29 @@ pub const HIDE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Largest side of the thumbnail kept for the app.
 pub const THUMB_MAX: u32 = 960;
 
+/// Whether this session lets Glide hide its window and see that it worked.
+/// False on Wayland (`WAYLAND_DISPLAY` set, or `XDG_SESSION_TYPE=wayland`):
+/// apps can't learn whether they are minimized there (winit even reports
+/// "not minimized"), so Glide doesn't minimize and relies on its UI lock and
+/// the approval notification. `env` reads an environment variable.
+pub fn window_can_hide(env: &dyn Fn(&str) -> Option<String>) -> bool {
+    let wayland_display = env("WAYLAND_DISPLAY").is_some_and(|v| !v.trim().is_empty());
+    let wayland_session =
+        env("XDG_SESSION_TYPE").is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    !(wayland_display || wayland_session)
+}
+
+/// [`window_can_hide`] for this process's environment.
+pub fn session_can_hide() -> bool {
+    window_can_hide(&|k| std::env::var(k).ok())
+}
+
 /// Whether the window is hidden enough to act, given how long ago the
 /// minimize was requested and what the platform reports (`None`: it reports
 /// nothing, e.g. Wayland, where Glide doesn't minimize and relies on its UI
-/// lock). `None` = keep waiting.
+/// lock). Only asked when hiding was requested on a session that can hide
+/// ([`window_can_hide`]), so there `Some(false)` past the timeout stops the
+/// run. `None` = keep waiting.
 pub fn hide_decision(elapsed: Duration, minimized: Option<bool>) -> Option<bool> {
     match minimized {
         None | Some(true) => Some(true),
@@ -460,12 +479,16 @@ impl RunState {
 pub struct WorkerOptions {
     /// Longest wait for the UI to confirm the window is out of the way.
     pub hide_wait: Duration,
+    /// The session can hide the window ([`session_can_hide`]); false on
+    /// Wayland, where real runs don't minimize.
+    pub can_hide: bool,
 }
 
 impl Default for WorkerOptions {
     fn default() -> Self {
         WorkerOptions {
             hide_wait: Duration::from_secs(5),
+            can_hide: session_can_hide(),
         }
     }
 }
@@ -601,7 +624,7 @@ pub fn start_task(
     notify: Notify,
     opts: WorkerOptions,
 ) -> RunHandle {
-    let hide = !req.dry_run;
+    let hide = !req.dry_run && opts.can_hide;
     spawn(notify, opts, hide, move |w| {
         run_task(host.as_ref(), &req, w)
     })
@@ -637,7 +660,7 @@ fn run_task(host: &dyn Host, req: &TaskRequest, w: &Worker) -> RunEnd {
         label: kit.label.clone(),
         notes: kit.notes.clone(),
     });
-    let hide = !req.dry_run;
+    let hide = !req.dry_run && w.opts.can_hide;
     if let Some(end) = hide_first(w, hide) {
         return end;
     }
@@ -688,7 +711,7 @@ pub fn start_skill(
     notify: Notify,
     opts: WorkerOptions,
 ) -> RunHandle {
-    let hide = !req.dry_run;
+    let hide = !req.dry_run && opts.can_hide;
     spawn(notify, opts, hide, move |w| {
         run_skill(host.as_ref(), &req, w)
     })
@@ -724,7 +747,7 @@ fn run_skill(host: &dyn Host, req: &SkillRequest, w: &Worker) -> RunEnd {
         ),
         notes: kit.notes.clone(),
     });
-    let hide = !req.dry_run;
+    let hide = !req.dry_run && w.opts.can_hide;
     if let Some(end) = hide_first(w, hide) {
         return end;
     }
@@ -821,6 +844,58 @@ mod tests {
         }
         assert!(stop_enabled(Phase::Running) && stop_enabled(Phase::Confirming));
         assert!(!stop_enabled(Phase::Stopping));
+    }
+
+    #[test]
+    fn wayland_sessions_cannot_hide() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(window_can_hide(&env(&[])), "Windows/macOS/X11");
+        assert!(window_can_hide(&env(&[("XDG_SESSION_TYPE", "x11")])));
+        assert!(window_can_hide(&env(&[("WAYLAND_DISPLAY", "")])));
+        assert!(!window_can_hide(&env(&[("WAYLAND_DISPLAY", "wayland-0")])));
+        assert!(!window_can_hide(&env(&[("XDG_SESSION_TYPE", "Wayland")])));
+        assert!(!window_can_hide(&env(&[
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("GDK_BACKEND", "wayland"),
+        ])));
+    }
+
+    #[test]
+    fn no_hide_never_minimizes_even_if_winit_says_not_minimized() {
+        // GNOME Wayland: winit reports Some(false), but the run must not
+        // minimize, wait, or abort.
+        let mut s = RunState::default();
+        let (h, tx) = handle(false);
+        let cancel = h.cancel.clone();
+        s.begin(h).ok().unwrap();
+        let (ack, acked) = HideAck::new();
+        tx.send(RunEvent::Hide(ack)).unwrap();
+        assert_eq!(s.poll(Some(false)), vec![]);
+        assert!(acked.recv().unwrap());
+        assert!(s.pending_hide.is_none());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(s.poll(Some(false)), vec![]);
+        let (req, _a) = ConfirmRequest::new("q".into());
+        tx.send(RunEvent::Confirm(req)).unwrap();
+        assert_eq!(s.poll(Some(false)), vec![WindowCmd::Attention]);
+        s.answer(true);
+        let (ack, acked) = HideAck::new();
+        tx.send(RunEvent::Hide(ack)).unwrap();
+        assert_eq!(s.poll(Some(false)), vec![]);
+        assert!(acked.recv().unwrap());
+        assert!(!cancel.load(Ordering::SeqCst), "never aborted");
+        tx.send(RunEvent::Finished(RunEnd::Done("ok".into())))
+            .unwrap();
+        assert_eq!(s.poll(Some(false)), vec![]);
+        assert_eq!(s.end, Some(RunEnd::Done("ok".into())));
     }
 
     #[test]
