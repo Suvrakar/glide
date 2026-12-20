@@ -1,0 +1,15 @@
+[package]
+name = "glide-skills"
+description = "Learned, replayable skills for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+serde.workspace = true
+serde_norway.workspace = true
+thiserror.workspace = true

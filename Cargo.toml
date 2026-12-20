@@ -18,8 +18,10 @@ glide-engine = { path = "crates/glide-engine", version = "0.1.0" }
 glide-safety = { path = "crates/glide-safety", version = "0.1.0" }
 glide-portal = { path = "crates/glide-portal", version = "0.1.0" }
 glide-mcp = { path = "crates/glide-mcp", version = "0.1.0" }
+glide-skills = { path = "crates/glide-skills", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_norway = "0.9"
 thiserror = "2"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
