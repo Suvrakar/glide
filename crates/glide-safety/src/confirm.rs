@@ -18,12 +18,30 @@ impl Confirmer for TerminalConfirmer {
         }
         eprint!("\n⚠️  {question}\n   Allow? [y/N] ");
         let _ = std::io::stderr().flush();
+        flush_tty_input();
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).is_err() {
             return false;
         }
         matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
     }
+}
+
+/// Discards keystrokes typed before a prompt appeared (Unix terminals:
+/// `tcflush(TCIFLUSH)` on stdin), so type-ahead can't answer it. Returns
+/// whether anything was flushed; a no-op when stdin isn't a terminal.
+pub fn flush_tty_input() -> bool {
+    flush_input_of(&std::io::stdin())
+}
+
+#[cfg(unix)]
+fn flush_input_of<F: std::os::fd::AsFd + IsTerminal>(f: &F) -> bool {
+    f.is_terminal() && rustix::termios::tcflush(f, rustix::termios::QueueSelector::IFlush).is_ok()
+}
+
+#[cfg(not(unix))]
+fn flush_input_of<F: IsTerminal>(_f: &F) -> bool {
+    false
 }
 
 /// Pre-programmed answers, for tests. Answers `false` once the script runs out.
@@ -51,6 +69,13 @@ impl Confirmer for ScriptedConfirmer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_is_a_noop_on_non_terminals() {
+        let f = std::fs::File::open("Cargo.toml").unwrap();
+        assert!(!flush_input_of(&f));
+    }
 
     #[test]
     fn scripted_answers_in_order_then_refuses() {

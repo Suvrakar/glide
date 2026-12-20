@@ -90,13 +90,25 @@ pub fn list_lines(dir: &Path) -> Vec<String> {
             } else {
                 ""
             };
+            let mut part = path.as_os_str().to_owned();
+            part.push(".part");
+            let part = PathBuf::from(part);
+            let leftover = if part.exists() {
+                format!(
+                    "  [leftover partial download {} — safe to delete]",
+                    part.display()
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "{:<9} {:>4} MB  {}{}  {}",
+                "{:<9} {:>4} MB  {}{}  {}{}",
                 m.name,
                 (m.size + 500_000) / 1_000_000,
                 status,
                 default,
-                path.display()
+                path.display(),
+                leftover
             )
         })
         .collect()
@@ -112,10 +124,22 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
+/// `[model] preset = "offline"` means this machine shouldn't go online
+/// unasked: downloading a model then needs `--allow-online`.
+pub fn download_allowed(preset: Option<crate::config::Preset>, allow_online: bool) -> Result<()> {
+    if preset == Some(crate::config::Preset::Offline) && !allow_online {
+        bail!(
+            "config has preset = \"offline\": downloading a voice model goes online; pass --allow-online to download it anyway"
+        );
+    }
+    Ok(())
+}
+
 /// `glide voice download-model`: the only Glide command that downloads.
-pub async fn download_model(name: &str, force: bool) -> Result<()> {
+pub async fn download_model(name: &str, force: bool, allow_online: bool) -> Result<()> {
     // Checked before any network access.
     let spec = ModelSpec::by_name(name)?;
+    download_allowed(crate::config::load(None)?.model.preset, allow_online)?;
     let dir = models_dir()?;
     eprintln!(
         "glide: downloading voice model {} ({} MB) from {}",
@@ -257,6 +281,29 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn download_refused_under_offline_preset() {
+        use crate::config::Preset;
+        assert!(download_allowed(None, false).is_ok());
+        let e = download_allowed(Some(Preset::Offline), false).unwrap_err();
+        assert!(e.to_string().contains("--allow-online"), "{e}");
+        assert!(download_allowed(Some(Preset::Offline), true).is_ok());
+    }
+
+    #[test]
+    fn list_mentions_leftover_partial_downloads() {
+        let d = std::env::temp_dir().join(format!("glide-voice-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("ggml-base-q5_1.bin.part"), b"x").unwrap();
+        let lines = list_lines(&d);
+        let base = lines.iter().find(|l| l.starts_with("base ")).unwrap();
+        assert!(base.contains("leftover partial download"), "{base}");
+        let tiny = lines.iter().find(|l| l.starts_with("tiny ")).unwrap();
+        assert!(!tiny.contains("leftover"), "{tiny}");
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

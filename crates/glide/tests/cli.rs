@@ -422,3 +422,19 @@ fn listen_requires_tty() {
         .stderr(predicate::str::contains("interactive terminal"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn download_refused_under_offline_preset_before_network() {
+    let (mut c, tmp) = isolated("voice-dl-offline");
+    std::fs::create_dir_all(tmp.join("config/glide")).unwrap();
+    std::fs::write(
+        tmp.join("config/glide/config.toml"),
+        "[model]\npreset = \"offline\"\n",
+    )
+    .unwrap();
+    c.args(["voice", "download-model", "base"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--allow-online"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}

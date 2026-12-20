@@ -206,6 +206,9 @@ async fn run_mcp(
     use glide_safety::{AuditLog, DialogConfirmer, Policy};
 
     let cfg = config::load(None)?;
+    if let Some(note) = mcp_offline_note(&cfg.model) {
+        eprintln!("{note}");
+    }
     let remember = cfg.safety.remember_portal_permission;
     let mut policy = Policy::default();
     if let Some(words) = cfg.safety.confirm_words.clone() {
@@ -353,12 +356,24 @@ fn offline_note(base_url: &str) -> String {
     )
 }
 
+/// `glide mcp` can't enforce offline mode: the client decides where
+/// screenshots go.
+fn mcp_offline_note(m: &config::ModelConfig) -> Option<&'static str> {
+    (m.preset == Some(config::Preset::Offline)).then_some(
+        "glide: note: preset = \"offline\" can't be enforced over MCP: the MCP client receives the screenshots and may send them to a cloud model",
+    )
+}
+
 /// `glide voice …`.
 async fn run_voice(cmd: &cli::VoiceCmd) -> Result<()> {
     use cli::VoiceCmd;
     match cmd {
         VoiceCmd::List => voice_cmd::list(),
-        VoiceCmd::DownloadModel { name, force } => voice_cmd::download_model(name, *force).await,
+        VoiceCmd::DownloadModel {
+            name,
+            force,
+            allow_online,
+        } => voice_cmd::download_model(name, *force, *allow_online).await,
         #[cfg(feature = "voice")]
         VoiceCmd::Transcribe {
             wav,
@@ -390,18 +405,62 @@ async fn run_listen(_dry_run: bool, _opts: &cli::RunOpts, _args: ListenArgs<'_>)
     bail!(voice_cmd::NO_VOICE)
 }
 
-/// `glide listen`: push-to-talk, local transcription, explicit confirmation,
-/// then the unchanged `glide do` path. Order matters: TTY check, model
-/// (offline enforcement), voice model verification and load — all before
-/// the microphone opens.
 #[cfg(feature = "voice")]
 async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) -> Result<i32> {
-    use glide_voice::{Review, StopReason, VoiceError};
     use std::io::IsTerminal;
-    use std::sync::mpsc::TryRecvError;
+    let mut load_stt =
+        |vs: &voice_cmd::VoiceSettings| -> Result<Box<dyn glide_voice::Transcriber>> {
+            Ok(Box::new(glide_voice::WhisperTranscriber::load(
+                &voice_cmd::models_dir()?,
+                vs.spec,
+            )?))
+        };
+    let mut make_source = |vs: &voice_cmd::VoiceSettings| -> Box<dyn glide_voice::AudioSource> {
+        Box::new(glide_voice::CpalSource::new(
+            vs.device.clone(),
+            vs.max_seconds,
+        ))
+    };
+    listen_flow(
+        dry_run,
+        opts,
+        args,
+        ListenDeps {
+            interactive: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+            load_stt: &mut load_stt,
+            make_source: &mut make_source,
+        },
+    )
+    .await
+}
 
+/// What `glide listen` needs from the outside world, injected so the order of
+/// checks can be tested without a microphone or a model.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+struct ListenDeps<'a> {
+    /// stdin and stderr are terminals.
+    interactive: bool,
+    /// Verifies and loads the speech model.
+    load_stt:
+        &'a mut dyn FnMut(&voice_cmd::VoiceSettings) -> Result<Box<dyn glide_voice::Transcriber>>,
+    /// Builds the audio source; the microphone opens when it is started.
+    make_source: &'a mut dyn FnMut(&voice_cmd::VoiceSettings) -> Box<dyn glide_voice::AudioSource>,
+}
+
+/// Steps 1-3 of `glide listen`: terminal check, model preparation (offline
+/// enforcement) and voice settings. Touches no audio and no speech model.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+fn listen_preflight(
+    opts: &cli::RunOpts,
+    args: &ListenArgs<'_>,
+    interactive: bool,
+) -> Result<(
+    config::Config,
+    config::PreparedModel,
+    voice_cmd::VoiceSettings,
+)> {
     // 1. Interactive terminal only (there is no --yes).
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    if !interactive {
         bail!("glide listen needs an interactive terminal");
     }
     // 2. Config, offline enforcement and provider: fails fast, before the mic.
@@ -415,8 +474,26 @@ async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) ->
         args.device,
         &cfg.voice,
     )?;
+    Ok((cfg, prepared, vs))
+}
+
+/// `glide listen`: push-to-talk, local transcription, explicit confirmation,
+/// then the unchanged `glide do` path. Order matters: preflight (terminal,
+/// offline enforcement, settings), then the verified speech model, and only
+/// then the audio source.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+async fn listen_flow(
+    dry_run: bool,
+    opts: &cli::RunOpts,
+    args: ListenArgs<'_>,
+    deps: ListenDeps<'_>,
+) -> Result<i32> {
+    use glide_voice::{Review, StopReason, VoiceError};
+    use std::sync::mpsc::TryRecvError;
+
+    let (cfg, prepared, vs) = listen_preflight(opts, &args, deps.interactive)?;
     // 4. Verify (SHA-256) and load the model. Never downloads.
-    let mut stt = glide_voice::WhisperTranscriber::load(&voice_cmd::models_dir()?, vs.spec)?;
+    let mut stt = (deps.load_stt)(&vs)?;
 
     // 5. The one stdin reader, for push-to-talk, review and confirmations.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -455,8 +532,8 @@ async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) ->
         auto_stop: vs.auto_stop,
         ..Default::default()
     };
-    let mut mic = glide_voice::CpalSource::new(vs.device.clone(), vs.max_seconds);
-    let recorded = glide_voice::record(&mut mic, &rec_opts, &mut || {
+    let mut mic = (deps.make_source)(&vs);
+    let recorded = glide_voice::record(mic.as_mut(), &rec_opts, &mut || {
         !matches!(rx.try_recv(), Err(TryRecvError::Empty))
     });
     drop(mic);
@@ -474,7 +551,7 @@ async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) ->
         language: vs.language.clone(),
         threads: None,
     };
-    let transcript = glide_voice::transcribe_audio(&mut stt, &audio, &topts);
+    let transcript = glide_voice::transcribe_audio(stt.as_mut(), &audio, &topts);
     drop(audio);
     drop(stt);
     let transcript = match transcript {
@@ -486,11 +563,15 @@ async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) ->
         Err(e) => return Err(e.into()),
     };
 
-    // 9. Type-ahead can't confirm.
-    while rx.try_recv().is_ok() {}
-    // 10. Always shown; runs only on an explicit yes.
+    // 9-10. Always shown; runs only on an explicit yes. Before each answer
+    // is read, type-ahead (queued lines and unread terminal input) is dropped.
+    let mut next_answer = || {
+        glide_safety::flush_tty_input();
+        while rx.try_recv().is_ok() {}
+        rx.recv().ok()
+    };
     let review =
-        glide_voice::review_transcript(&transcript, &mut || rx.recv().ok(), &mut std::io::stderr());
+        glide_voice::review_transcript(&transcript, &mut next_answer, &mut std::io::stderr());
     let (task, edited) = match review {
         Review::Cancelled => {
             eprintln!("glide: cancelled");
@@ -552,9 +633,10 @@ impl ChannelConfirmer {
 impl glide_safety::Confirmer for ChannelConfirmer {
     fn confirm(&mut self, question: &str) -> bool {
         use std::io::Write;
-        while self.rx.try_recv().is_ok() {}
         eprint!("\n⚠️  {question}\n   Allow? [y/N] ");
         let _ = std::io::stderr().flush();
+        glide_safety::flush_tty_input();
+        while self.rx.try_recv().is_ok() {}
         match self.rx.recv() {
             Ok(line) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
             Err(_) => false,
@@ -1409,6 +1491,106 @@ mod tests {
         assert!(matches!(c.command, Command::Mcp { no_a11y: true, .. }));
     }
 
+    fn no_listen_args() -> ListenArgs<'static> {
+        ListenArgs {
+            voice_model: None,
+            language: None,
+            max_seconds: None,
+            auto_stop: false,
+            device: None,
+        }
+    }
+
+    /// Runs `listen_flow` with counting fakes; the rejection must happen
+    /// before the speech model is loaded or any audio source is built.
+    async fn listen_rejected(opts: &cli::RunOpts, interactive: bool) -> String {
+        use std::cell::Cell;
+        let loads = Cell::new(0);
+        let sources = Cell::new(0);
+        let mut load_stt =
+            |_: &voice_cmd::VoiceSettings| -> Result<Box<dyn glide_voice::Transcriber>> {
+                loads.set(loads.get() + 1);
+                bail!("model must not be loaded")
+            };
+        let mut make_source = |_: &voice_cmd::VoiceSettings| -> Box<dyn glide_voice::AudioSource> {
+            sources.set(sources.get() + 1);
+            unreachable!("audio source must not be built")
+        };
+        let r = listen_flow(
+            true,
+            opts,
+            no_listen_args(),
+            ListenDeps {
+                interactive,
+                load_stt: &mut load_stt,
+                make_source: &mut make_source,
+            },
+        )
+        .await;
+        assert_eq!((loads.get(), sources.get()), (0, 0));
+        format!("{:#}", r.expect_err("listen must be rejected"))
+    }
+
+    #[tokio::test]
+    async fn listen_rejects_offline_violation_before_any_audio() {
+        let d = tmp_dir("listen-offline");
+        let cfg = d.join("c.toml");
+        std::fs::write(&cfg, "").unwrap();
+        let opts = cli::RunOpts {
+            provider: Some(config::Provider::Openai),
+            model: Some("x".into()),
+            config: Some(cfg.clone()),
+            offline: true,
+            ..Default::default()
+        };
+        let e = listen_rejected(&opts, true).await;
+        assert!(e.contains("offline mode"), "{e}");
+        std::fs::write(
+            &cfg,
+            "[model]\npreset = \"offline\"\nbase_url = \"http://10.0.0.2:11434/v1\"\n",
+        )
+        .unwrap();
+        let opts = cli::RunOpts {
+            config: Some(cfg),
+            ..Default::default()
+        };
+        let e = listen_rejected(&opts, true).await;
+        assert!(e.contains("not local"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_requires_terminal_before_anything() {
+        let e = listen_rejected(&cli::RunOpts::default(), false).await;
+        assert!(e.contains("interactive terminal"), "{e}");
+    }
+
+    #[test]
+    fn listen_preflight_rejects_bad_voice_settings() {
+        let d = tmp_dir("listen-voice");
+        let cfg = d.join("c.toml");
+        std::fs::write(&cfg, "[voice]\nmodel = \"base.en\"\nlanguage = \"de\"\n").unwrap();
+        let opts = cli::RunOpts {
+            config: Some(cfg),
+            ..Default::default()
+        };
+        let e = match listen_preflight(&opts, &no_listen_args(), true) {
+            Ok(_) => panic!("base.en + de must be rejected"),
+            Err(e) => e,
+        };
+        assert!(e.to_string().contains("English-only"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn mcp_warns_under_offline_preset() {
+        let mut m = config::ModelConfig::default();
+        assert!(mcp_offline_note(&m).is_none());
+        m.preset = Some(config::Preset::Offline);
+        let n = mcp_offline_note(&m).unwrap();
+        assert!(n.contains("MCP client"), "{n}");
+    }
+
     #[test]
     fn pre_audit_entry_text() {
         let e = pre_audit_entry("open the calculator", false);
@@ -1461,7 +1643,7 @@ mod tests {
             Cli::try_parse_from(["glide", "voice", "download-model", "base", "--force"]).unwrap();
         assert!(matches!(
             &c.command,
-            Command::Voice { cmd: cli::VoiceCmd::DownloadModel { name, force: true } } if name == "base"
+            Command::Voice { cmd: cli::VoiceCmd::DownloadModel { name, force: true, .. } } if name == "base"
         ));
     }
 

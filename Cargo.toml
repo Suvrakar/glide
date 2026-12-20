@@ -59,3 +59,5 @@ sha2 = "0.11"
 cpal = "0.18"
 # Voice feature only: vendors whisper.cpp (needs cmake + a C++ compiler).
 whisper-rs = { version = "0.16", default-features = false }
+# Unix only: discard unread terminal input before a confirmation prompt (safe tcflush).
+rustix = { version = "1.1", default-features = false, features = ["std", "termios"] }

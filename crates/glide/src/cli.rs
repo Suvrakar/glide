@@ -158,6 +158,9 @@ pub enum VoiceCmd {
         /// Download again even if a verified copy is installed.
         #[arg(long)]
         force: bool,
+        /// Download even though the config has preset = "offline".
+        #[arg(long)]
+        allow_online: bool,
     },
     /// Transcribe a WAV file locally (needs the voice feature).
     Transcribe {
