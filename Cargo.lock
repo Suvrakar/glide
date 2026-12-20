@@ -1138,6 +1138,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "glide-mcp"
+version = "0.1.0"
+dependencies = [
+ "glide-capture",
+ "glide-core",
+ "glide-engine",
+ "glide-input",
+ "glide-safety",
+ "serde_json",
+]
+
+[[package]]
 name = "glide-models"
 version = "0.1.0"
 dependencies = [

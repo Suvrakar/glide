@@ -1,0 +1,17 @@
+[package]
+name = "glide-mcp"
+description = "MCP server for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+glide-core.workspace = true
+glide-capture.workspace = true
+glide-input.workspace = true
+glide-engine.workspace = true
+glide-safety.workspace = true
+serde_json.workspace = true
