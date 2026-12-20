@@ -25,9 +25,10 @@ glide --dry-run run skills/examples/new-text-note.yaml   # print the planned act
 Each click/scroll/drag step stores a small grayscale crop of its target. On replay Glide finds that crop on the current screen, so the step still works when a window moved. If the target is gone or ambiguous:
 
 - by default the model **heals** the step (same provider options as `glide do`: `--provider`, `--model`, `--base-url`, `--config`). Every healed step is printed; nothing changes silently. If no model can be set up, healing is off and Glide says so;
-- `--no-heal` fails the step instead and never calls a model;
-- `--allow-fallback` clicks the recorded point when the step isn't healed (use with care: the screen may have changed);
+- `--no-heal` never calls a model: a step whose target is lost fails;
+- `--allow-fallback` uses the recorded point for a lost target, but only with `--no-heal` or when no model is available (use with care: the screen may have changed). Without it, `--no-heal` fails lost targets. If healing was tried and failed, the step fails even with `--allow-fallback`. A fallback point outside the screen fails the step;
 - `--update` writes the healed targets back into the file, only after the whole run succeeded. Your `{{params}}` stay as they are; the values you passed are never written back.
+- `--dry-run` sends no input, but if a model is configured and a step needs healing, screenshots are still sent to the model, and risky steps still ask for confirmation.
 
 Exit codes: 0 when every step succeeded, 1 on failure, 130 when cancelled with Ctrl+C.
 
@@ -37,7 +38,7 @@ Safety:
 - A skill file is **untrusted input**, like a model's reply: every step goes through the same checks, risky steps still ask you, and there is no flag to skip confirmations. Only run skills you have read.
 - Recordings and saved runs keep **typed text verbatim**. Don't type passwords while teaching, and review a file before sharing it. Saved skill files are owner-only.
 - Where the accessibility tree is available, every replayed click/scroll/drag is also checked against the element under it, like `glide do` and MCP clicks (this only ever adds confirmations; `--no-a11y` turns it off). Skills store points only: when `glide do --save` clicked an element by name, the skill keeps the point it resolved to.
-- Every replayed step is written to the audit log, tagged `[skill]`.
+- Every replayed step is written to the audit log, tagged `[skill]` (`[mcp] skill step` when run through MCP `run_skill`).
 
 > **Status:** implemented on the main branch; real-hardware verification is pending. Please report what works and what doesn't.
 

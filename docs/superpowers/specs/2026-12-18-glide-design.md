@@ -31,7 +31,7 @@ Cargo workspace; each crate has one responsibility and a narrow public API.
 | `glide-a11y` | Accessibility tree snapshot → `ElementTree`; element lookup by role/name/path | AT-SPI (`zbus` 6 directly; the `atspi` crate is on zbus 5), UIA (`uiautomation`), AX (not yet: no safe binding with element bounds) |
 | `glide-models` | `trait ModelProvider` + implementations: openai-compat, anthropic, gemini, ollama | `reqwest`, `tokio` |
 | `glide-agent` | Observe → plan → act → verify loop; prompt building; action parsing | above crates |
-| `glide-skills` | Record demonstrations, YAML skill format, deterministic replay, self-healing | `serde_yaml`, `rdev` (input hooks) |
+| `glide-skills` | Record demonstrations, YAML skill format, deterministic replay, self-healing | `serde_norway`, `rdev` (input hooks) |
 | `glide-safety` | Policy engine (allow/deny/confirm), app allowlist, local Confirm UI hook, audit log (JSONL), kill switch | — |
 | `glide-mcp` | stdio MCP server exposing tools: `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag`, `wait`, `run_skill`, `a11y_tree` (planned: `do_task`) | `rmcp` |
 | `glide-voice` | Push-to-talk capture + local STT | `cpal`, `whisper-rs` |
