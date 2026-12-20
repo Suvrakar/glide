@@ -1,6 +1,7 @@
 mod backend;
 mod cli;
 mod config;
+mod voice_cmd;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -34,6 +35,46 @@ async fn main() -> Result<()> {
                     glide_safety::sanitize(&format!("{e:#}"), 2000)
                 );
                 std::process::exit(1);
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Command::Voice { cmd } = &cli.command {
+        if let Err(e) = run_voice(cmd).await {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Command::Listen {
+        opts,
+        voice_model,
+        language,
+        max_seconds,
+        auto_stop,
+        device,
+    } = &cli.command
+    {
+        let args = ListenArgs {
+            voice_model: voice_model.as_deref(),
+            language: language.as_deref(),
+            max_seconds: *max_seconds,
+            auto_stop: *auto_stop,
+            device: device.as_deref(),
+        };
+        let code = match run_listen(cli.dry_run, opts, args).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!(
+                    "glide: error: {}",
+                    glide_safety::sanitize(&format!("{e:#}"), 2000)
+                );
+                1
             }
         };
         std::process::exit(code);
@@ -253,6 +294,7 @@ async fn run_do(
             no_a11y: opts.no_a11y,
             save: save.zip(skill_name).map(|((p, _), n)| (p, n)),
             pre_audit: None,
+            confirmer: None,
         },
         &cfg,
         prepared,
@@ -311,6 +353,215 @@ fn offline_note(base_url: &str) -> String {
     )
 }
 
+/// `glide voice …`.
+async fn run_voice(cmd: &cli::VoiceCmd) -> Result<()> {
+    use cli::VoiceCmd;
+    match cmd {
+        VoiceCmd::List => voice_cmd::list(),
+        VoiceCmd::DownloadModel { name, force } => voice_cmd::download_model(name, *force).await,
+        #[cfg(feature = "voice")]
+        VoiceCmd::Transcribe {
+            wav,
+            voice_model,
+            language,
+        } => {
+            let cfg = config::load(None)?;
+            voice_cmd::transcribe_file(wav, voice_model.as_deref(), language.as_deref(), &cfg.voice)
+        }
+        #[cfg(feature = "voice")]
+        VoiceCmd::Devices => voice_cmd::devices(),
+        #[cfg(not(feature = "voice"))]
+        VoiceCmd::Transcribe { .. } | VoiceCmd::Devices => bail!(voice_cmd::NO_VOICE),
+    }
+}
+
+/// `glide listen` voice flags.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+struct ListenArgs<'a> {
+    voice_model: Option<&'a str>,
+    language: Option<&'a str>,
+    max_seconds: Option<u32>,
+    auto_stop: bool,
+    device: Option<&'a str>,
+}
+
+#[cfg(not(feature = "voice"))]
+async fn run_listen(_dry_run: bool, _opts: &cli::RunOpts, _args: ListenArgs<'_>) -> Result<i32> {
+    bail!(voice_cmd::NO_VOICE)
+}
+
+/// `glide listen`: push-to-talk, local transcription, explicit confirmation,
+/// then the unchanged `glide do` path. Order matters: TTY check, model
+/// (offline enforcement), voice model verification and load — all before
+/// the microphone opens.
+#[cfg(feature = "voice")]
+async fn run_listen(dry_run: bool, opts: &cli::RunOpts, args: ListenArgs<'_>) -> Result<i32> {
+    use glide_voice::{Review, StopReason, VoiceError};
+    use std::io::IsTerminal;
+    use std::sync::mpsc::TryRecvError;
+
+    // 1. Interactive terminal only (there is no --yes).
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        bail!("glide listen needs an interactive terminal");
+    }
+    // 2. Config, offline enforcement and provider: fails fast, before the mic.
+    let (cfg, prepared) = prepare_run(opts)?;
+    // 3. Voice settings: CLI over [voice].
+    let vs = voice_cmd::voice_settings(
+        args.voice_model,
+        args.language,
+        args.max_seconds,
+        args.auto_stop,
+        args.device,
+        &cfg.voice,
+    )?;
+    // 4. Verify (SHA-256) and load the model. Never downloads.
+    let mut stt = glide_voice::WhisperTranscriber::load(&voice_cmd::models_dir()?, vs.spec)?;
+
+    // 5. The one stdin reader, for push-to-talk, review and confirmations.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx
+                        .send(line.trim_end_matches(['\r', '\n']).to_string())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    // 6. Push to talk.
+    eprintln!("Press Enter to start talking (Ctrl+C to quit).");
+    if rx.recv().is_err() {
+        eprintln!("glide: cancelled");
+        return Ok(130);
+    }
+    // 7. Record on this thread (cpal streams may be !Send).
+    eprintln!(
+        "● recording… press Enter to stop (max {} s)",
+        vs.max_seconds
+    );
+    let rec_opts = glide_voice::RecordOptions {
+        max_seconds: vs.max_seconds,
+        auto_stop: vs.auto_stop,
+        ..Default::default()
+    };
+    let mut mic = glide_voice::CpalSource::new(vs.device.clone(), vs.max_seconds);
+    let recorded = glide_voice::record(&mut mic, &rec_opts, &mut || {
+        !matches!(rx.try_recv(), Err(TryRecvError::Empty))
+    });
+    drop(mic);
+    let (audio, why) = recorded?;
+    let reason = match why {
+        StopReason::User => "you pressed Enter",
+        StopReason::Silence => "silence",
+        StopReason::MaxDuration => "time limit",
+        StopReason::SourceEnded => "microphone closed",
+    };
+    eprintln!("■ stopped ({reason}, {:.1} s)", audio.seconds());
+
+    // 8. Transcribe locally, then drop the audio.
+    let topts = glide_voice::TranscribeOptions {
+        language: vs.language.clone(),
+        threads: None,
+    };
+    let transcript = glide_voice::transcribe_audio(&mut stt, &audio, &topts);
+    drop(audio);
+    drop(stt);
+    let transcript = match transcript {
+        Ok(t) => t,
+        Err(VoiceError::Empty) => {
+            eprintln!("glide: heard nothing");
+            return Ok(1);
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    // 9. Type-ahead can't confirm.
+    while rx.try_recv().is_ok() {}
+    // 10. Always shown; runs only on an explicit yes.
+    let review =
+        glide_voice::review_transcript(&transcript, &mut || rx.recv().ok(), &mut std::io::stderr());
+    let (task, edited) = match review {
+        Review::Cancelled => {
+            eprintln!("glide: cancelled");
+            return Ok(130);
+        }
+        Review::Run { task, edited } => (task, edited),
+    };
+    // 11. The unchanged agent path, with the confirmed transcript audited first.
+    execute_task(
+        TaskRun {
+            dry_run,
+            task: &task,
+            max_steps: opts.max_steps,
+            no_a11y: opts.no_a11y,
+            save: None,
+            pre_audit: Some(pre_audit_entry(&task, edited)),
+            confirmer: Some(Box::new(ChannelConfirmer::new(rx))),
+        },
+        &cfg,
+        prepared,
+    )
+    .await
+}
+
+/// The audit entry recording a confirmed spoken task.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+fn pre_audit_entry(task: &str, edited: bool) -> glide_safety::AuditEntry {
+    glide_safety::AuditEntry {
+        step: 0,
+        thought: format!(
+            "[voice] task{}: {}",
+            if edited { " (edited)" } else { "" },
+            glide_safety::strip_invisible(task)
+        ),
+        action: None,
+        risk: "n/a".into(),
+        decision: "confirmed".into(),
+        result: String::new(),
+        resolved: None,
+        targets: Vec::new(),
+    }
+}
+
+/// Asks like `TerminalConfirmer`, but reads answers from the single stdin
+/// reader `glide listen` owns (a second reader would steal lines). Lines typed
+/// before the question appeared are discarded.
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+struct ChannelConfirmer {
+    rx: std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+impl ChannelConfirmer {
+    fn new(rx: std::sync::mpsc::Receiver<String>) -> Self {
+        ChannelConfirmer { rx }
+    }
+}
+
+impl glide_safety::Confirmer for ChannelConfirmer {
+    fn confirm(&mut self, question: &str) -> bool {
+        use std::io::Write;
+        while self.rx.try_recv().is_ok() {}
+        eprint!("\n⚠️  {question}\n   Allow? [y/N] ");
+        let _ = std::io::stderr().flush();
+        match self.rx.recv() {
+            Ok(line) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
+            Err(_) => false,
+        }
+    }
+}
+
 /// One agent run of a task (typed or spoken).
 struct TaskRun<'a> {
     dry_run: bool,
@@ -321,6 +572,8 @@ struct TaskRun<'a> {
     save: Option<(&'a std::path::Path, String)>,
     /// Written to the audit log before the agent starts (e.g. the confirmed voice transcript).
     pre_audit: Option<glide_safety::AuditEntry>,
+    /// Who answers risky-step questions; `None` = `TerminalConfirmer`.
+    confirmer: Option<Box<dyn glide_safety::Confirmer>>,
 }
 
 /// The agent part of `glide do`: opens the backend (only now, after the
@@ -344,6 +597,7 @@ async fn execute_task(
         no_a11y,
         save,
         pre_audit,
+        confirmer,
     } = t;
     let config::PreparedModel {
         resolved, provider, ..
@@ -416,7 +670,8 @@ async fn execute_task(
         Some(i) => i.as_mut(),
         None => &mut dry_input,
     };
-    let mut confirmer = TerminalConfirmer;
+    let mut confirmer: Box<dyn glide_safety::Confirmer> =
+        confirmer.unwrap_or_else(|| Box::new(TerminalConfirmer));
     let mut records: Vec<StepRecord> = Vec::new();
     let keep = save.is_some();
     let mut on_step = |r: &StepRecord| {
@@ -430,7 +685,7 @@ async fn execute_task(
         input,
         model: provider.as_ref(),
         policy: &policy,
-        confirmer: &mut confirmer,
+        confirmer: confirmer.as_mut(),
         audit: audit.as_mut(),
         cancel,
         options: AgentOptions {
@@ -1138,6 +1393,62 @@ mod tests {
         assert!(matches!(c.command, Command::Mcp { no_a11y: false, .. }));
         let c = Cli::try_parse_from(["glide", "mcp", "--no-a11y"]).unwrap();
         assert!(matches!(c.command, Command::Mcp { no_a11y: true, .. }));
+    }
+
+    #[test]
+    fn pre_audit_entry_text() {
+        let e = pre_audit_entry("open the calculator", false);
+        assert_eq!(e.thought, "[voice] task: open the calculator");
+        assert_eq!((e.step, e.decision.as_str()), (0, "confirmed"));
+        assert!(e.action.is_none());
+        let e = pre_audit_entry("open \u{202E}firefox\x1b", true);
+        assert_eq!(e.thought, "[voice] task (edited): open firefox");
+    }
+
+    #[test]
+    fn channel_confirmer_drains_type_ahead() {
+        use glide_safety::Confirmer;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send("y".to_string()).unwrap();
+        let mut c = ChannelConfirmer::new(rx);
+        // A line typed before the question is discarded; then EOF means no.
+        drop(tx);
+        assert!(!c.confirm("delete everything?"));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut c = ChannelConfirmer::new(rx);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tx.send(" YES ".to_string()).unwrap();
+        });
+        assert!(c.confirm("q"));
+    }
+
+    #[test]
+    fn listen_and_voice_parse() {
+        use clap::Parser;
+        let c = Cli::try_parse_from([
+            "glide",
+            "listen",
+            "--offline",
+            "--voice-model",
+            "tiny",
+            "--max-seconds",
+            "9",
+            "--auto-stop",
+        ])
+        .unwrap();
+        assert!(matches!(
+            &c.command,
+            Command::Listen { opts, voice_model: Some(m), max_seconds: Some(9), auto_stop: true, .. }
+                if opts.offline && m == "tiny"
+        ));
+        let c =
+            Cli::try_parse_from(["glide", "voice", "download-model", "base", "--force"]).unwrap();
+        assert!(matches!(
+            &c.command,
+            Command::Voice { cmd: cli::VoiceCmd::DownloadModel { name, force: true } } if name == "base"
+        ));
     }
 
     #[test]

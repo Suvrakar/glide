@@ -343,3 +343,76 @@ fn run_offline_rejects_cloud_provider() {
         .stderr(predicate::str::contains("offline mode"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn listen_help_lists_flags() {
+    glide()
+        .args(["listen", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--offline"))
+        .stdout(predicate::str::contains("--voice-model"))
+        .stdout(predicate::str::contains("--max-seconds"))
+        .stdout(predicate::str::contains("--auto-stop"));
+}
+
+#[test]
+fn voice_list_shows_models() {
+    let (mut c, tmp) = isolated("voice-list");
+    c.args(["voice", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base"))
+        .stdout(predicate::str::contains("not installed"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn download_unknown_model_fails() {
+    let (mut c, tmp) = isolated("voice-dl");
+    c.args(["voice", "download-model", "huge"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("tiny, base, small"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(not(feature = "voice"))]
+#[test]
+fn listen_without_feature_explains() {
+    let (mut c, tmp) = isolated("listen-nofeat");
+    c.arg("listen")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--features voice"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(not(feature = "voice"))]
+#[test]
+fn voice_transcribe_and_devices_without_feature_explain() {
+    for args in [
+        &["voice", "devices"][..],
+        &["voice", "transcribe", "x.wav"][..],
+    ] {
+        let (mut c, tmp) = isolated("voice-nofeat");
+        c.args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("--features voice"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+/// The TTY check runs first, so the microphone is never opened (stdin is a pipe here).
+#[cfg(feature = "voice")]
+#[test]
+fn listen_requires_tty() {
+    let (mut c, tmp) = isolated("listen-tty");
+    c.arg("listen")
+        .write_stdin("")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("interactive terminal"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
