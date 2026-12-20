@@ -75,7 +75,12 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&action)?);
         return Ok(());
     }
-    let (_capturer, mut input) = backend::open_backend(backend::detect())?;
+    let kind = backend::detect();
+    // Only the portal reads the config here, so a broken config file does not
+    // break plain X11/Windows/macOS input.
+    let remember = kind != backend::BackendKind::Portal
+        || config::load(None)?.safety.remember_portal_permission;
+    let (_capturer, mut input) = backend::open_backend(kind, remember)?;
     input.perform(&action)?;
     Ok(())
 }
@@ -165,7 +170,7 @@ async fn run_do(
     let (capturer, mut real_input): (Box<dyn Capturer>, Option<Box<dyn InputDriver>>) = if dry_run {
         (backend::open_capturer(kind)?, None)
     } else {
-        let (c, i) = backend::open_backend(kind)?;
+        let (c, i) = backend::open_backend(kind, cfg.safety.remember_portal_permission)?;
         (c, Some(i))
     };
     let mut dry_input = RecordingDriver::new();

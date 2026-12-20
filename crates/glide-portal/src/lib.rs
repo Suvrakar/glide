@@ -1,8 +1,8 @@
-//! One xdg-desktop-portal RemoteDesktop+ScreenCast session (Linux/Wayland):
-//! screen frames via PipeWire and pointer/keyboard input via portal `Notify*`
-//! calls. The user approves the desktop's dialog once; a restore token
-//! remembers the approval. On other OSes only the pure [`convert`] helpers
-//! are compiled.
+//! One xdg-desktop-portal session (Linux/Wayland): screen frames via PipeWire
+//! and, in control mode (RemoteDesktop+ScreenCast), pointer/keyboard input via
+//! portal `Notify*` calls. A control session can be remembered with a restore
+//! token; a capture-only (plain ScreenCast) session never is. On other OSes
+//! only the pure [`convert`] helpers are compiled.
 
 pub mod convert;
 
@@ -12,7 +12,7 @@ mod frames;
 mod session;
 
 #[cfg(target_os = "linux")]
-pub use session::{PortalError, PortalSession};
+pub use session::{PortalError, PortalSession, SessionMode};
 
 #[cfg(target_os = "linux")]
 mod wrappers;

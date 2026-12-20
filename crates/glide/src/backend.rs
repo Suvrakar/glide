@@ -1,6 +1,8 @@
 //! Picks the screen-capture/input backend: native (X11, Windows, macOS) or the
 //! Wayland desktop portal.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use glide_capture::{Capturer, XcapCapturer};
 use glide_input::{EnigoDriver, InputDriver};
@@ -60,32 +62,119 @@ pub fn detect() -> BackendKind {
     }
 }
 
+/// What a portal session is opened for.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalUse {
+    /// `glide shot` and dry runs: screen capture only, never remote control.
+    CaptureOnly,
+    /// Real input (`glide click/type/...`, `glide do`): capture + remote control.
+    Control,
+}
+
+/// How to open the portal for one use.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub struct PortalPlan {
+    pub mode: PortalUse,
+    /// Restore token file to read and write; `None` = don't persist.
+    pub token_file: Option<PathBuf>,
+    /// Delete an existing token file first (the user opted out).
+    pub delete_token: bool,
+    /// Line printed to stderr before the desktop's dialog may appear.
+    pub banner: String,
+}
+
+/// Pure planning: `remember` is `[safety] remember_portal_permission`;
+/// `token_path` is where the restore token lives (`None`: no home directory).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn portal_plan(use_: PortalUse, remember: bool, token_path: Option<PathBuf>) -> PortalPlan {
+    match use_ {
+        PortalUse::CaptureOnly => PortalPlan {
+            mode: use_,
+            token_file: None,
+            delete_token: false,
+            banner: "glide: Wayland portal — screen capture only (approve the screen-share dialog)"
+                .into(),
+        },
+        PortalUse::Control => {
+            let delete_token = !remember && token_path.is_some();
+            let token_file = token_path.filter(|_| remember);
+            let banner = match &token_file {
+                Some(p) => format!(
+                    "glide: Wayland portal — screen capture + remote control (approve once; permission is remembered until you delete {})",
+                    p.display()
+                ),
+                None => "glide: Wayland portal — screen capture + remote control (approve the dialog; permission is not remembered)".into(),
+            };
+            PortalPlan {
+                mode: use_,
+                token_file,
+                delete_token,
+                banner,
+            }
+        }
+    }
+}
+
+/// Where the portal restore token lives:
+/// `$XDG_DATA_HOME/glide/portal-restore-token` (`~/.local/share/glide/...`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn portal_token_path() -> Option<PathBuf> {
+    crate::config::dirs().map(|d| d.data_dir().join("portal-restore-token"))
+}
+
 #[cfg(target_os = "linux")]
-fn open_portal_pair() -> Result<(Box<dyn Capturer>, Box<dyn InputDriver>)> {
+fn open_portal_pair(
+    use_: PortalUse,
+    remember: bool,
+) -> Result<(Box<dyn Capturer>, Box<dyn InputDriver>)> {
     use anyhow::Context;
-    eprintln!(
-        "glide: Wayland detected — using your desktop's screen-cast/remote-control portal (approve the dialog once; it is remembered)"
-    );
-    let token = crate::config::dirs().map(|d| d.data_dir().join("portal-restore-token"));
-    let (cap, drv) = glide_portal::open_portal(token).context("opening the desktop portal")?;
+    use glide_portal::SessionMode;
+    let plan = portal_plan(use_, remember, portal_token_path());
+    if plan.delete_token {
+        if let Some(p) = portal_token_path() {
+            match std::fs::remove_file(&p) {
+                Ok(()) => eprintln!("glide: deleted saved portal permission {}", p.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!(
+                    "glide: warning: could not delete saved portal permission {}: {e}",
+                    p.display()
+                ),
+            }
+        }
+    }
+    eprintln!("{}", plan.banner);
+    let mode = match plan.mode {
+        PortalUse::CaptureOnly => SessionMode::CaptureOnly,
+        PortalUse::Control => SessionMode::Control,
+    };
+    let (cap, drv) =
+        glide_portal::open_portal(mode, plan.token_file).context("opening the desktop portal")?;
     Ok((Box::new(cap), Box::new(drv)))
 }
 
-/// Opens both halves (capture + input).
-pub fn open_backend(kind: BackendKind) -> Result<(Box<dyn Capturer>, Box<dyn InputDriver>)> {
+/// Opens both halves (capture + input) for real input. On the portal this is
+/// a remote-control session; `remember_portal_permission` decides whether the
+/// approval is saved.
+pub fn open_backend(
+    kind: BackendKind,
+    remember_portal_permission: bool,
+) -> Result<(Box<dyn Capturer>, Box<dyn InputDriver>)> {
     #[cfg(target_os = "linux")]
     if kind == BackendKind::Portal {
-        return open_portal_pair();
+        return open_portal_pair(PortalUse::Control, remember_portal_permission);
     }
-    let _ = kind;
+    let _ = (kind, remember_portal_permission);
     Ok((Box::new(XcapCapturer), Box::new(EnigoDriver::new()?)))
 }
 
-/// Opens only the capture half (no input injection set up for native).
+/// Opens only the capture half (`glide shot`, dry runs). On the portal this
+/// is a capture-only session that never grants or stores remote control.
 pub fn open_capturer(kind: BackendKind) -> Result<Box<dyn Capturer>> {
     #[cfg(target_os = "linux")]
     if kind == BackendKind::Portal {
-        return Ok(open_portal_pair()?.0);
+        return Ok(open_portal_pair(PortalUse::CaptureOnly, false)?.0);
     }
     let _ = kind;
     Ok(Box::new(XcapCapturer))
@@ -123,6 +212,49 @@ mod tests {
         assert_eq!(choose_backend(false, Some("wayland"), None), Native);
         // An unknown override falls back to the auto choice (with a warning).
         assert_eq!(choose_backend(true, Some("wayland"), Some("bogus")), Portal);
+    }
+
+    #[test]
+    fn capture_only_commands_never_get_remote_control() {
+        let tok = std::path::PathBuf::from("/home/u/.local/share/glide/portal-restore-token");
+        for remember in [true, false] {
+            let p = portal_plan(PortalUse::CaptureOnly, remember, Some(tok.clone()));
+            assert_eq!(p.mode, PortalUse::CaptureOnly);
+            assert_eq!(p.token_file, None);
+            assert!(!p.delete_token);
+            assert_eq!(
+                p.banner,
+                "glide: Wayland portal — screen capture only (approve the screen-share dialog)"
+            );
+        }
+    }
+
+    #[test]
+    fn control_remembers_permission_by_default() {
+        let tok = std::path::PathBuf::from("/home/u/.local/share/glide/portal-restore-token");
+        let p = portal_plan(PortalUse::Control, true, Some(tok.clone()));
+        assert_eq!(p.mode, PortalUse::Control);
+        assert_eq!(p.token_file, Some(tok));
+        assert!(!p.delete_token);
+        assert_eq!(
+            p.banner,
+            "glide: Wayland portal — screen capture + remote control (approve once; permission is remembered until you delete /home/u/.local/share/glide/portal-restore-token)"
+        );
+        assert!(!p.banner.contains("detected"));
+    }
+
+    #[test]
+    fn control_opt_out_drops_and_deletes_token() {
+        let tok = std::path::PathBuf::from("/t/portal-restore-token");
+        let p = portal_plan(PortalUse::Control, false, Some(tok));
+        assert_eq!(p.mode, PortalUse::Control);
+        assert_eq!(p.token_file, None);
+        assert!(p.delete_token);
+        assert!(p.banner.contains("not remembered"), "{}", p.banner);
+        // No home directory: nothing to remember or delete.
+        let p = portal_plan(PortalUse::Control, true, None);
+        assert_eq!((p.token_file, p.delete_token), (None, false));
+        assert!(p.banner.contains("not remembered"), "{}", p.banner);
     }
 
     #[test]
