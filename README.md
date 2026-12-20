@@ -51,6 +51,67 @@ every click is another model call. Glide aims to fix that:
 
 *The comparison reflects our understanding as of December 2026. Corrections are welcome via issues.*
 
+## Quick start: how to use Glide
+
+**1. Install.** Until the first binary release is tagged, build from source ([full instructions](#from-source)):
+
+```bash
+# Debian/Ubuntu build deps (see "From source" for the full list)
+sudo apt install -y pkg-config clang libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev \
+  libwayland-dev libegl-dev libgbm-dev libxdo-dev libxi-dev libxtst-dev
+cargo install --locked --git https://github.com/Suvrakar/glide glide-agent
+glide --version
+```
+
+**2. Pick an AI model.** Glide sends a screenshot to a vision model every step, so speed depends on your hardware:
+
+| Your computer | Use | Setup |
+|---|---|---|
+| NVIDIA/AMD GPU with 8 GB+ VRAM, or Apple Silicon | **Ollama, 100% local and free** | `ollama pull qwen2.5vl:7b` (the default, no flags needed) |
+| No dedicated GPU (most office laptops) | **A cloud model** (fast, pay per use) | Claude: `ant auth login` or `export ANTHROPIC_API_KEY=...`, then add `--provider anthropic` |
+| | | or any OpenAI-compatible API: `export GLIDE_API_KEY=...`, add `--provider openai --model <vision-model>` |
+
+> [!WARNING]
+> Local vision models on a CPU-only machine are **very slow**: a single step can take several minutes or time out. If you have no GPU, use a cloud model, or try the smaller `--model qwen2.5vl:3b`.
+
+**3. Check that Glide can see your screen.**
+
+```bash
+glide shot -o screen.png     # Wayland: approve the screen-share dialog
+```
+
+**4. Do a dry run first.** Glide shows what it *would* do, without clicking or typing anything:
+
+```bash
+glide --dry-run do "open the calculator"                          # local Ollama
+glide --dry-run do "open the calculator" --provider anthropic     # Claude
+```
+
+**5. Let it act.** Watch the first runs. Risky steps (delete, send, pay, Enter, closing apps) stop and ask you `Allow? [y/N]`. Press **Ctrl+C** to stop, twice to quit immediately.
+
+```bash
+glide do "open the calculator and compute 12*34" --max-steps 10
+```
+
+**6. Teach it once, replay it forever.** Save a successful run as a skill, then replay it without any AI calls:
+
+```bash
+glide do "export this invoice as PDF" --save invoice.yaml
+glide run invoice.yaml
+```
+
+**More:** drive your desktop from Claude Code/Codex/Cursor ([MCP](#use-glide-from-claude-code-codex-or-cursor-mcp)), speak tasks ([Voice](#voice-local-speech-to-text)), or guarantee nothing leaves your machine ([Offline mode](#offline-mode)).
+
+**Troubleshooting**
+
+| Problem | Fix |
+|---|---|
+| A step never finishes / times out | The model is too slow for your hardware: use a cloud model or `qwen2.5vl:3b` (see step 2) |
+| `no API key` | Set `GLIDE_API_KEY` (or `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`) |
+| Screenshot fails on Linux | Wayland: approve the dialog. X11: run inside an X11 session, or force a backend with `GLIDE_BACKEND=x11` / `portal` |
+| Clicks land in the wrong place | Report it with your OS, display scaling and `glide shot` output; try `--no-a11y` |
+| Risky steps are denied without asking (MCP) | Install `zenity` (Linux) so Glide can show its confirmation dialog |
+
 ## Install
 
 > [!NOTE]
@@ -349,7 +410,7 @@ Grounding quality (how accurately a model points at things on screen) varies a l
 | `gemma3:12b` / `gemma3:4b` | ~8 / ~3 GB | 16 / 8 GB | Good reading of screen text, looser click coordinates |
 | `llama3.2-vision:11b` | ~8 GB | 16 GB | Works; coordinate accuracy lower than Qwen-VL |
 
-Tip: CPU-only inference of a 7B vision model can take 30–120 s per step. Glide's 300 s HTTP timeout allows for this.
+Tip: these sizes assume a GPU. On a CPU-only laptop a 7B vision model can take **several minutes per step** (measured: over 10 minutes on an integrated-graphics AMD laptop), which exceeds Glide's 300 s per-request timeout. Use `qwen2.5vl:3b`, or a cloud model, on machines without a dedicated GPU.
 
 ## Roadmap
 
