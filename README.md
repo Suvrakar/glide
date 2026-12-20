@@ -30,8 +30,8 @@ every click is another model call. Glide aims to fix that:
 - 🧠 **Any model:** OpenAI-compatible APIs (OpenAI, DeepSeek, OpenRouter, vLLM, LM Studio), Anthropic Claude, Google Gemini, and **Ollama for 100% local and private** use. ✅ (main branch)
 - 🔁 **Teach once, replay forever:** record a task one time and save it as a readable YAML *skill*. Replays run **with zero model calls**, so they're fast, free and repeatable. The model only steps in to repair a step that broke because the UI changed. 🚧 v0.4
 - 🎯 **Clicks real buttons, not guessed pixels:** Glide reads the OS accessibility tree (UIA / AX / AT-SPI), so it targets actual UI elements, with screenshots as the fallback. 🚧 v0.5
-- 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. 🚧 v0.3
-- 🛡️ **Safety guardrails:** Glide asks you in the terminal before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
+- 🔌 **MCP server:** let Claude Code, Codex, Cursor or any MCP client drive your desktop through Glide. ✅ (main branch), real-client verification pending
+- 🛡️ **Safety guardrails:** Glide asks you (in the terminal for `glide do`, in a desktop dialog for `glide mcp`) before steps that match a risk heuristic (risky words like delete, send or purchase; risky key combos; Enter; typed newlines), and the model can't answer the confirmation for you. Plus Ctrl+C to stop, a step limit and an audit log. The heuristic is not a guarantee: see [How it stays safe](#how-it-stays-safe). ✅ (main branch) App allowlists and a global kill-switch hotkey are 🚧 v0.5.
 - 🦀 **Native and small:** a single Rust binary, no Electron, no Chromium. ✅
 - 🖥️ **Cross-platform:** Linux, Windows and macOS. ✅
 
@@ -45,7 +45,7 @@ every click is another model call. Glide aims to fix that:
 | Bring any model, incl. local Ollama | ✅ | ❌ single vendor | varies |
 | Record once, replay without the model | 🚧 v0.4 | ❌ | rare |
 | Accessibility-tree element targeting | 🚧 v0.5 | varies | rare |
-| MCP server | 🚧 v0.3 | ❌ | some |
+| MCP server | ✅ (main branch), real-client verification pending | ❌ | some |
 | Native binary, no Electron | ✅ | varies | varies |
 
 *The comparison reflects our understanding as of December 2026. Corrections are welcome via issues.*
@@ -74,7 +74,7 @@ Prebuilt binaries and one-line installers are coming in v1.0.
 On Wayland, Glide goes through your desktop's portal dialogs:
 
 - `glide shot` and `glide --dry-run do` ask for **screen capture only** (a plain screen-share dialog). This is never remembered and never grants mouse or keyboard control.
-- Real input (`glide click`, `glide type`, `glide do`, ...) asks for **screen capture + remote control**. By default the approval is remembered: the portal returns a restore token, which Glide saves (owner-only, mode 0600) to `~/.local/share/glide/portal-restore-token` (`$XDG_DATA_HOME/glide/portal-restore-token` if that is set). Later runs present it and skip the dialog.
+- Real input (`glide click`, `glide type`, `glide do`, `glide mcp`, ...) asks for **screen capture + remote control**. By default the approval is remembered: the portal returns a restore token, which Glide saves (owner-only, mode 0600) to `~/.local/share/glide/portal-restore-token` (`$XDG_DATA_HOME/glide/portal-restore-token` if that is set). Later runs present it and skip the dialog.
 - **The token is a credential.** Any program running as your user that can read it can ask the portal for remote control of your desktop without a dialog (from the same app context). Your desktop still shows its screen-sharing indicator while a session is live.
 - **Revoke:** delete `~/.local/share/glide/portal-restore-token` (and log out to end any session still running). Glide then asks again next time. The desktop may keep its own record of the grant, which deleting the file does not clear, so if the token may have been copied, treat it as still usable.
 - **Opt out:** set `remember_portal_permission = false` under `[safety]` in the config file. Glide then asks every time, never saves a token, and deletes an existing one.
@@ -122,7 +122,7 @@ With a cloud provider, each step's screenshot is sent to that provider. Use Olla
 
 ### How it stays safe
 
-- Glide asks **you** in the terminal before any step that matches its risk heuristic: risky words (*delete, send, purchase*, ...) in the model's description of the step, in typed text or in element names; risky key combos like `alt+f4`; pressing Enter; and typed text containing a newline. The model can't answer the confirmation for you.
+- Glide asks **you** (in the terminal for `glide do`; in a desktop dialog for `glide mcp`) before any step that matches its risk heuristic: risky words (*delete, send, purchase*, ...) in the model's description of the step, in typed text or in element names; risky key combos like `alt+f4`; pressing Enter; and typed text containing a newline. The model can't answer the confirmation for you.
 - **Ctrl+C** stops after the current step; press it twice to quit immediately.
 - Every step is written to an audit log (path printed at start; Glide warns if it can't create one).
 - The step limit defaults to 30 (`--max-steps`).
@@ -143,13 +143,48 @@ max_steps = 30
 # confirm_words = ["delete", "send", "purchase"]   # REPLACES the built-in list; keep the defaults you want
 ```
 
+## Use Glide from Claude Code, Codex or Cursor (MCP)
+
+`glide mcp` runs an MCP server on stdio that exposes `screenshot`, `click`, `type_text`, `key`, `scroll`, `drag` and `wait`.
+
+Claude Code:
+
+```bash
+claude mcp add glide -- glide mcp
+```
+
+Cursor and other clients that use the `mcpServers` JSON format:
+
+```json
+{"mcpServers": {"glide": {"command": "glide", "args": ["mcp"]}}}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.glide]
+command = "glide"
+args = ["mcp"]
+tool_timeout_sec = 300   # leave time to answer confirmation dialogs
+```
+
+Safety:
+- Risky steps show a desktop dialog that only you can answer; it shows the exact action first and the client's description last, in «quotes». An unanswered dialog closes after 120 s and the step is denied. Actions too long to show in full (e.g. long `type_text`) are denied; split them into smaller steps. On Linux, install zenity for confirmations: `sudo apt install zenity`. Without it, risky steps are denied (kdialog is not used because it can't default to No).
+- The `intent` text comes from the MCP client and is self-reported. Glide's risk heuristic looks at it, so a malicious or careless client can describe a risky step innocently, and steps that don't match the heuristic run without a dialog (up to the action cap). Only connect clients you trust, and keep `--max-actions` low.
+- After 3 declined or denied steps in a row, Glide refuses every further action until you restart `glide mcp`. There are also at most 50 confirmation dialogs per session.
+- If the client cancels a call (MCP `notifications/cancelled`) before Glide starts it, the call returns "cancelled by client" and the step is skipped: no dialog, no input. A step already showing its dialog or being performed is not interrupted. When the client disconnects, `glide mcp` exits and any still-queued steps are never run.
+- There is a per-session action cap (`--max-actions`, default 200).
+- Every action is written to the audit log (path printed on stderr at start; Glide warns if it can't create one).
+- `glide --dry-run mcp` records inputs without performing them (screenshots are still real; on Wayland this shows a screen-share prompt). Confirmation dialogs are still shown in a dry run.
+- `--max-side` sets the default screenshot size when the client doesn't choose one.
+
 ## Roadmap
 
 | Version | Feature | Status |
 |---|---|---|
 | v0.1 | Screen capture, mouse and keyboard, CLI, CI on 3 OSes | ✅ released |
 | v0.2 | 🧠 **AI agent loop** (`glide do "..."`), any model, safety confirmations, native Wayland | 🚧 agent loop done; native Wayland implemented, verification pending |
-| v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | 🚧 |
+| v0.3 | 🔌 MCP server for Claude Code, Codex and Cursor | ✅ implemented (main branch); verification on real clients pending |
 | v0.4 | 🔁 **Skills**: record a task once, replay it without the model, self-repair | 🚧 |
 | v0.5 | 🎯 Accessibility-tree targeting, native overlay UI | 🚧 |
 | v0.6 | 🎙️ Voice commands and a fully offline mode | 🚧 |

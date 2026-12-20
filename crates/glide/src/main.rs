@@ -42,6 +42,26 @@ async fn main() -> Result<()> {
         std::process::exit(code);
     }
 
+    if let Command::Mcp {
+        max_actions,
+        max_side,
+    } = &cli.command
+    {
+        if let Err(e) = run_mcp(cli.dry_run, *max_actions, *max_side).await {
+            eprintln!(
+                "glide: error: {}",
+                glide_safety::sanitize(&format!("{e:#}"), 2000)
+            );
+            std::process::exit(1);
+        }
+        // The client is gone: exit now so jobs still queued on the desktop
+        // worker are never executed after the disconnect.
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(0);
+    }
+
     if let Command::Shot { output, max_side } = &cli.command {
         if cli.dry_run {
             println!(
@@ -83,6 +103,62 @@ async fn main() -> Result<()> {
     let (_capturer, mut input) = backend::open_backend(kind, remember)?;
     input.perform(&action)?;
     Ok(())
+}
+
+/// Runs the MCP stdio server. stdout carries protocol frames only; logs go to stderr.
+async fn run_mcp(dry_run: bool, max_actions: u32, max_side: Option<u32>) -> Result<()> {
+    use glide_mcp::{serve_stdio, Desktop, GlideServer, WorkerConfig, WorkerHandle};
+    use glide_safety::{AuditLog, DialogConfirmer, Policy};
+
+    let cfg = config::load(None)?;
+    let remember = cfg.safety.remember_portal_permission;
+    let mut policy = Policy::default();
+    if let Some(words) = cfg.safety.confirm_words.clone() {
+        policy.confirm_words = words;
+    }
+    if dry_run {
+        eprintln!("glide: dry run: no mouse/keyboard input is performed");
+    }
+    let make = move || -> Result<Desktop, String> {
+        let kind = backend::detect();
+        let (capturer, input): (_, Box<dyn glide_input::InputDriver>) = if dry_run {
+            let c = backend::open_capturer(kind).map_err(|e| format!("{e:#}"))?;
+            (c, Box::new(glide_input::RecordingDriver::new()))
+        } else {
+            backend::open_backend(kind, remember).map_err(|e| format!("{e:#}"))?
+        };
+        let audit = match config::dirs() {
+            Some(d) => match AuditLog::create(&d.data_dir().join("audit")) {
+                Ok(a) => {
+                    eprintln!("glide: audit log {}", a.path().display());
+                    Some(a)
+                }
+                Err(e) => {
+                    eprintln!("glide: WARNING: no audit log ({e}); actions will not be recorded");
+                    None
+                }
+            },
+            None => {
+                eprintln!("glide: WARNING: no audit log (no home directory)");
+                None
+            }
+        };
+        Ok(Desktop {
+            capturer,
+            input,
+            policy,
+            confirmer: Box::new(DialogConfirmer),
+            audit,
+        })
+    };
+    let worker = WorkerHandle::spawn(WorkerConfig { max_actions }, make)
+        .context("starting desktop worker")?;
+    eprintln!("glide: MCP server on stdio (max {max_actions} actions)");
+    let mut server = GlideServer::new(worker);
+    if let Some(n) = max_side {
+        server = server.with_default_max_side(n);
+    }
+    serve_stdio(server).await
 }
 
 async fn run_do(

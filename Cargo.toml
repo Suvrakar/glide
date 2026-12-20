@@ -17,6 +17,7 @@ glide-input = { path = "crates/glide-input", version = "0.1.0" }
 glide-engine = { path = "crates/glide-engine", version = "0.1.0" }
 glide-safety = { path = "crates/glide-safety", version = "0.1.0" }
 glide-portal = { path = "crates/glide-portal", version = "0.1.0" }
+glide-mcp = { path = "crates/glide-mcp", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -41,3 +42,5 @@ toml = "1"
 directories = "6"
 ctrlc = "3"
 embed-manifest = "1.5"
+tokio-util = "0.7"
+rmcp = { version = "3.16", features = ["server", "transport-io", "macros"] }
