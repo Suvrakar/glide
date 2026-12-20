@@ -3,3 +3,8 @@
 !docs/**/*.png
 !assets/**/*.png
 .worktrees/
+
+# Local secrets
+.env
+.env.*
+!.env.example
