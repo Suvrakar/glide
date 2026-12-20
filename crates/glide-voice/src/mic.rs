@@ -53,6 +53,14 @@ pub fn choose(names: &[String], default: Option<usize>, hint: Option<&str>) -> O
     }
 }
 
+/// Whether a stream error should end the recording. Glitches (buffer
+/// over/underruns, a rerouted default device, refused real-time priority, a
+/// momentarily busy device) don't; unknown kinds do.
+pub fn is_fatal(kind: cpal::ErrorKind) -> bool {
+    use cpal::ErrorKind::*;
+    !matches!(kind, Xrun | DeviceChanged | RealtimeDenied | DeviceBusy)
+}
+
 /// Builds an input stream for sample type `T`, converting to f32 in the callback.
 fn build_stream<T: cpal::SizedSample + Send + 'static>(
     device: &cpal::Device,
@@ -63,6 +71,7 @@ fn build_stream<T: cpal::SizedSample + Send + 'static>(
     max_samples: usize,
 ) -> Result<cpal::Stream, VoiceError> {
     let mut sent = 0usize;
+    let warned = AtomicBool::new(false);
     device
         .build_input_stream::<T, _, _>(
             config,
@@ -75,7 +84,13 @@ fn build_stream<T: cpal::SizedSample + Send + 'static>(
                 // The receiver is gone after stop(); nothing to do then.
                 let _ = tx.send(data[..take].iter().map(|&s| convert(s)).collect());
             },
-            move |_err| failed.store(true, Ordering::SeqCst),
+            move |err: cpal::Error| {
+                if is_fatal(err.kind()) {
+                    failed.store(true, Ordering::SeqCst);
+                } else if !warned.swap(true, Ordering::SeqCst) {
+                    eprintln!("glide: microphone glitch ignored: {}", err.kind());
+                }
+            },
             None,
         )
         .map_err(device_err)
@@ -176,6 +191,24 @@ impl AudioSource for CpalSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fatal_stream_errors_stop_recording() {
+        use cpal::ErrorKind::*;
+        for k in [
+            DeviceNotAvailable,
+            HostUnavailable,
+            PermissionDenied,
+            StreamInvalidated,
+            BackendError,
+            Other,
+        ] {
+            assert!(is_fatal(k), "{k:?} must stop the recording");
+        }
+        for k in [Xrun, DeviceChanged, RealtimeDenied, DeviceBusy] {
+            assert!(!is_fatal(k), "{k:?} is a glitch, not a failure");
+        }
+    }
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

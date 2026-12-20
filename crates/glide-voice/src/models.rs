@@ -174,23 +174,48 @@ pub async fn download_model(
     if !needs_download(dir, spec, force)? {
         return Ok(DownloadOutcome::AlreadyInstalled(dest));
     }
-    let client = reqwest::Client::builder()
+    let client = download_client()?;
+    fetch_verified(&client, &spec.url(), spec, &dest, progress).await?;
+    Ok(DownloadOutcome::Downloaded(dest))
+}
+
+/// What to do with a redirect during a model download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectDecision {
+    Follow,
+    /// Too many redirects: stop and return the redirect response (fails as a non-2xx).
+    Stop,
+    /// A redirect to anything but https.
+    Refuse,
+}
+
+/// Redirect rule for model downloads: https only, at most 10 hops.
+pub fn redirect_decision(scheme: &str, previous_hops: usize) -> RedirectDecision {
+    if scheme != "https" {
+        RedirectDecision::Refuse
+    } else if previous_hops >= 10 {
+        RedirectDecision::Stop
+    } else {
+        RedirectDecision::Follow
+    }
+}
+
+/// The model-download client: HTTPS only (redirects too, at most 10), 30 s
+/// connect and 60 s read timeouts.
+pub fn download_client() -> Result<reqwest::Client, VoiceError> {
+    reqwest::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(30))
         .read_timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.url().scheme() != "https" {
-                a.error("non-https redirect")
-            } else if a.previous().len() >= 10 {
-                a.stop()
-            } else {
-                a.follow()
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::custom(
+            |a| match redirect_decision(a.url().scheme(), a.previous().len()) {
+                RedirectDecision::Follow => a.follow(),
+                RedirectDecision::Stop => a.stop(),
+                RedirectDecision::Refuse => a.error("non-https redirect"),
+            },
+        ))
         .build()
-        .map_err(|e| VoiceError::Download(e.to_string()))?;
-    fetch_verified(&client, &spec.url(), spec, &dest, progress).await?;
-    Ok(DownloadOutcome::Downloaded(dest))
+        .map_err(|e| VoiceError::Download(e.to_string()))
 }
 
 /// Testable core: fetch `url` with `client` into `dest` (via `dest.part`), hashing while
@@ -497,6 +522,68 @@ mod tests {
         .await;
         match r {
             Err(VoiceError::Download(m)) => assert!(m.contains("404"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!dest.exists());
+        assert!(!part_of(&dest).exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[tokio::test]
+    async fn download_client_refuses_plain_http() {
+        let server = serve(200, b"hello").await;
+        let r = download_client()
+            .unwrap()
+            .get(format!("{}/m.bin", server.uri()))
+            .send()
+            .await;
+        assert!(r.is_err(), "plain http must be refused");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn redirect_policy_is_https_only_and_bounded() {
+        assert_eq!(redirect_decision("https", 0), RedirectDecision::Follow);
+        assert_eq!(redirect_decision("https", 9), RedirectDecision::Follow);
+        assert_eq!(redirect_decision("https", 10), RedirectDecision::Stop);
+        assert_eq!(redirect_decision("http", 0), RedirectDecision::Refuse);
+        assert_eq!(redirect_decision("ftp", 3), RedirectDecision::Refuse);
+    }
+
+    /// One-shot HTTP/1.1 server on 127.0.0.1 that streams `body` chunked (no
+    /// Content-Length), so only the streaming size cap can catch an oversize body.
+    fn chunked_server(body: &'static [u8]) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for b in body.chunks(2) {
+                let _ = write!(sock, "{:x}\r\n", b.len());
+                let _ = sock.write_all(b);
+                let _ = sock.write_all(b"\r\n");
+            }
+            let _ = sock.write_all(b"0\r\n\r\n");
+        });
+        format!("http://{addr}/m.bin")
+    }
+
+    #[tokio::test]
+    async fn fetch_verified_streamed_oversize_aborts() {
+        let url = chunked_server(b"hello, world");
+        let d = tmp("fetch-chunked");
+        let dest = d.join("hello.bin");
+        let r = fetch_verified(&reqwest::Client::new(), &url, &HELLO, &dest, &mut |_, _| {}).await;
+        match r {
+            Err(VoiceError::Download(m)) => assert!(m.contains("more than"), "{m}"),
             other => panic!("{other:?}"),
         }
         assert!(!dest.exists());
