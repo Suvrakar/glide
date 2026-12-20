@@ -32,6 +32,24 @@ impl ShotMap {
         }
     }
 
+    /// Map for a driver with its own coordinate space (see
+    /// `InputDriver::input_space`), such as the Wayland portal, whose pointer
+    /// moves in the stream's logical `space_w` x `space_h` units with the
+    /// origin at the stream's top-left. Screenshot pixels are scaled straight
+    /// into that space: no monitor origin and no extra display scale
+    /// (`input_scale` 1.0), because the driver already works in logical units.
+    pub fn for_input_space(shot_w: u32, shot_h: u32, space_w: u32, space_h: u32) -> ShotMap {
+        ShotMap {
+            shot_w: shot_w.max(1),
+            shot_h: shot_h.max(1),
+            phys_w: space_w.max(1),
+            phys_h: space_h.max(1),
+            origin_x: 0,
+            origin_y: 0,
+            input_scale: 1.0,
+        }
+    }
+
     pub fn to_screen(&self, p: Point) -> Point {
         let sx = p.x.clamp(0, self.shot_w as i32 - 1) as f64;
         let sy = p.y.clamp(0, self.shot_h as i32 - 1) as f64;
@@ -165,6 +183,20 @@ mod tests {
             dy: 3,
         };
         assert_eq!(map_action(&scroll, &m), scroll);
+    }
+
+    #[test]
+    fn for_input_space_maps_into_driver_space() {
+        let m = ShotMap::for_input_space(1280, 720, 1920, 1080);
+        assert_eq!(
+            m.to_screen(Point { x: 640, y: 360 }),
+            Point { x: 960, y: 540 }
+        );
+        // x clamps to 1279; 1279 * 1920 / 1280 = 1918.5, which rounds half away from zero to 1919.
+        assert_eq!(
+            m.to_screen(Point { x: 5000, y: -3 }),
+            Point { x: 1919, y: 0 }
+        );
     }
 
     #[test]

@@ -29,6 +29,10 @@ pub struct ModelConfig {
 pub struct SafetyConfig {
     pub confirm_words: Option<Vec<String>>,
     pub max_steps: u32,
+    /// Wayland portal: save the remote-control approval as a restore token so
+    /// later runs skip the dialog. `false` asks every time and deletes a saved
+    /// token.
+    pub remember_portal_permission: bool,
 }
 
 impl Default for SafetyConfig {
@@ -36,6 +40,7 @@ impl Default for SafetyConfig {
         SafetyConfig {
             confirm_words: None,
             max_steps: 30,
+            remember_portal_permission: true,
         }
     }
 }
@@ -292,6 +297,7 @@ mod tests {
         assert_eq!(r.model, "qwen2.5vl:7b");
         assert_eq!(r.base_url, "http://localhost:11434/v1");
         assert_eq!(c.safety.max_steps, 30);
+        assert!(c.safety.remember_portal_permission);
     }
 
     #[test]
@@ -427,6 +433,9 @@ mod tests {
         assert_eq!(c.model.provider, Provider::Anthropic);
         assert_eq!(c.safety.max_steps, 5);
         assert_eq!(c.safety.confirm_words, Some(vec!["wire".to_string()]));
+        assert!(c.safety.remember_portal_permission, "defaults to true");
+        std::fs::write(&p, "[safety]\nremember_portal_permission = false\n").unwrap();
+        assert!(!load(Some(&p)).unwrap().safety.remember_portal_permission);
         assert!(load(Some(&dir.join("missing.toml"))).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

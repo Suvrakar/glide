@@ -479,3 +479,35 @@ async fn model_error_is_audited_before_erroring() {
         lines[0]
     );
 }
+
+/// Wraps `RecordingDriver` but declares its own input coordinate space.
+struct SpaceDriver {
+    inner: RecordingDriver,
+}
+
+impl InputDriver for SpaceDriver {
+    fn perform(&mut self, action: &Action) -> Result<(), InputError> {
+        self.inner.perform(action)
+    }
+    fn input_space(&self) -> Option<(u32, u32)> {
+        Some((1920, 1080))
+    }
+}
+
+#[tokio::test]
+async fn maps_into_driver_input_space_when_declared() {
+    let model = Scripted::new(&[CLICK, DONE]);
+    let mut h = Harness::new(vec![]);
+    let mut driver = SpaceDriver {
+        inner: RecordingDriver::new(),
+    };
+    h.run_with(&model, 10, Some(&mut driver), None)
+        .await
+        .unwrap();
+    match &driver.inner.performed[0] {
+        Action::Click { target, .. } => {
+            assert_eq!(*target, Target::Point(Point { x: 960, y: 540 }))
+        }
+        other => panic!("expected click, got {other:?}"),
+    }
+}

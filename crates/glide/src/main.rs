@@ -1,11 +1,10 @@
+mod backend;
 mod cli;
 mod config;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use cli::{Cli, Command};
-use glide_capture::{Capturer, XcapCapturer};
-use glide_input::{EnigoDriver, InputDriver};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -51,7 +50,7 @@ async fn main() -> Result<()> {
             );
             return Ok(());
         }
-        let screen = XcapCapturer
+        let screen = backend::open_capturer(backend::detect())?
             .capture_primary()
             .context("screen capture failed")?;
         let mut frame = screen.frame;
@@ -76,7 +75,13 @@ async fn main() -> Result<()> {
         println!("{}", serde_json::to_string(&action)?);
         return Ok(());
     }
-    EnigoDriver::new()?.perform(&action)?;
+    let kind = backend::detect();
+    // Only the portal reads the config here, so a broken config file does not
+    // break plain X11/Windows/macOS input.
+    let remember = kind != backend::BackendKind::Portal
+        || config::load(None)?.safety.remember_portal_permission;
+    let (_capturer, mut input) = backend::open_backend(kind, remember)?;
+    input.perform(&action)?;
     Ok(())
 }
 
@@ -89,8 +94,9 @@ async fn run_do(
     max_steps: Option<u32>,
     config_path: Option<&std::path::Path>,
 ) -> Result<i32> {
+    use glide_capture::Capturer;
     use glide_engine::{Agent, AgentOptions, Outcome, StepRecord};
-    use glide_input::RecordingDriver;
+    use glide_input::{InputDriver, RecordingDriver};
     use glide_safety::{AuditLog, Policy, TerminalConfirmer};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -158,18 +164,24 @@ async fn run_do(
         resolved.provider, resolved.model, suffix
     );
 
-    let mut real_input;
-    let mut dry_input = RecordingDriver::new();
-    let input: &mut dyn InputDriver = if dry_run {
-        &mut dry_input
+    // Backend is opened only after config/model resolution above, so config
+    // errors fail before any portal dialog.
+    let kind = backend::detect();
+    let (capturer, mut real_input): (Box<dyn Capturer>, Option<Box<dyn InputDriver>>) = if dry_run {
+        (backend::open_capturer(kind)?, None)
     } else {
-        real_input = EnigoDriver::new()?;
-        &mut real_input
+        let (c, i) = backend::open_backend(kind, cfg.safety.remember_portal_permission)?;
+        (c, Some(i))
+    };
+    let mut dry_input = RecordingDriver::new();
+    let input: &mut dyn InputDriver = match real_input.as_mut() {
+        Some(i) => i.as_mut(),
+        None => &mut dry_input,
     };
     let mut confirmer = TerminalConfirmer;
     let mut on_step = |r: &StepRecord| eprintln!("{}", step_line(r));
     let mut agent = Agent {
-        capturer: &XcapCapturer,
+        capturer: capturer.as_ref(),
         input,
         model: provider.as_ref(),
         policy: &policy,

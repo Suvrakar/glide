@@ -345,69 +345,93 @@ pub fn to_portal_cmds(action: &Action) -> Result<Vec<PortalCmd>, InputError> {
 
 ---
 
-### Task 4: `PortalDriver` (Linux, xdg-desktop-portal RemoteDesktop + ScreenCast)
+### Task 4: `glide-portal` — one Wayland portal session for capture + input (Linux)
+
+**Finding (2026-12-19, dev machine Ubuntu GNOME Wayland):** xcap 0.10 still fails here. GNOME refuses `org.gnome.Shell.Screenshot` to non-allowlisted apps, and the Screenshot portal with `interactive=false` returns `Response(Other)`. Interactive mode would need a human every time. So capture on GNOME must use the **ScreenCast** stream of the same RemoteDesktop session used for input. That's one consent dialog, remembered via a restore token.
 
 **Files:**
-- Create: `crates/glide-input/src/portal.rs` (`#[cfg(target_os = "linux")]`)
-- Modify: `crates/glide-input/Cargo.toml`, `crates/glide-input/src/lib.rs`
+- Create: `crates/glide-portal/Cargo.toml`, `crates/glide-portal/src/lib.rs` (Linux-only implementation; on other OSes the crate compiles to an empty lib), `crates/glide-portal/src/session.rs`, `crates/glide-portal/src/frames.rs`, `crates/glide-portal/src/convert.rs`
+- Modify: root `Cargo.toml` (`glide-portal` in `[workspace.dependencies]`; `pipewire = "0.10"`, matching xcap's version, so nothing is duplicated)
 
 **Interfaces:**
-- Consumes: `PortalCmd` and `to_portal_cmds` (Task 3); `InputDriver::input_space` (Task 2).
+- Consumes: `glide_input::PortalCmd` (Task 3). glide-portal depends on glide-input for the `PortalCmd` type only. glide-input must NOT depend on glide-portal.
 - Produces (Linux only):
-  - `PortalDriver::connect(restore_token_file: Option<std::path::PathBuf>) -> Result<PortalDriver, InputError>`. This blocks until the session has started, which may show the desktop's permission dialog. Afterwards it saves any new restore token to the file (creating parent dirs; mode 0600 on unix via `OpenOptionsExt`).
-  - `impl InputDriver for PortalDriver`:
-    - `perform` maps through `to_portal_cmds` and runs each command in order. `Sleep` uses `std::thread::sleep`.
-    - Before returning an error mid-sequence, it best-effort releases every key and button pressed so far in that action, so nothing is left held.
-    - `input_space()` returns the stream's `size()`.
-  - The session is closed when the driver is dropped.
+  - `PortalSession::open(restore_token_file: Option<PathBuf>) -> Result<Arc<PortalSession>, PortalError>`. It blocks until the RemoteDesktop+ScreenCast session has started (this may show the desktop dialog), saves the new restore token (mode 0600), starts the PipeWire frame thread, and waits up to 5 s for the first frame.
+  - `PortalSession::stream_size(&self) -> (u32, u32)`: the logical stream size (input coordinate space).
+  - `PortalSession::latest_frame(&self) -> Result<(u32, u32, Vec<u8>), PortalError>`: the most recent RGBA frame (width, height, tightly packed RGBA). Before returning, it waits up to 1 s for a frame newer than the last call, so the agent sees the result of its previous action.
+  - `PortalSession::run(&self, cmds: Vec<PortalCmd>) -> Result<(), PortalError>`: executes the input commands in order on the session's worker. On error mid-sequence it best-effort releases pressed keys and buttons.
+  - `PortalError` (thiserror): `Portal(String)`, `PipeWire(String)`, `Timeout(String)`, `Io(String)`.
+- Pure, tested on all OSes (`convert.rs`): `fn to_rgba(format: PixelFormat, width: u32, height: u32, stride: usize, data: &[u8]) -> Result<Vec<u8>, String>`, with `PixelFormat { Rgb, Rgba, Rgbx, Bgrx, Bgra }`. It honors the row stride (row padding is dropped) and sets alpha to 255 for x formats.
 
-Design (no `unsafe`):
-- `connect` spawns a worker `std::thread` that builds a `tokio::runtime::Builder::new_current_thread().enable_all()` runtime. Inside it, the worker:
-  1. creates `RemoteDesktop` and `Screencast` proxies;
-  2. calls `create_session`;
-  3. calls `select_devices` with `KEYBOARD | POINTER`, `PersistMode::ExplicitlyRevoked`, and the restore token if the file exists;
-  4. calls `select_sources` with `MONITOR`, `multiple(false)` and `CursorMode::EMBEDDED`;
-  5. calls `start(&session, None, ..).await?.response()?`;
-  6. reads `streams()[0]`: `pipe_wire_node_id()` and `size()`;
-  7. sends `Ok((size, token))` back over a `std::sync::mpsc` channel;
-  8. loops receiving `(Vec<PortalCmd>, std::sync::mpsc::Sender<Result<(), InputError>>)` jobs and runs them with `notify_pointer_motion_absolute(&session, node, x, y, Default::default())`, `notify_pointer_button`, `notify_keyboard_keysym` and `notify_pointer_axis_discrete`.
-- `PortalDriver` holds the job `Sender` and the stream size. On drop, it closes the job sender, so the worker loop ends and closes the session.
-- Verify every ashpd name against `~/.cargo/registry/src/*/ashpd-0.14.*/src/desktop/{remote_desktop,screencast}.rs` and the module docs. If a name differs, adapt to the real API. Note: the restore token for a combined session is returned in the `start` response, `SelectedDevices::restore_token()`.
+Design:
+- Session worker thread: own tokio current-thread runtime, using ashpd. The steps:
+  1. `RemoteDesktop::create_session`;
+  2. `select_devices` with KEYBOARD|POINTER, `PersistMode::ExplicitlyRevoked` and the restore token;
+  3. `Screencast::select_sources` with MONITOR, `multiple(false)` and `CursorMode::EMBEDDED`;
+  4. `start`, reading stream 0's node id and size, and the restore token from the start response;
+  5. a job loop for `run()`.
+- PipeWire thread: adapted from xcap 0.10.1 `src/linux/wayland_video_recorder.rs` (Apache-2.0; credit it in a comment, with the source URL). It connects to the node with `MAP_BUFFERS`, offers formats RGB/RGBA/RGBx/BGRx/BGRA, and on each buffer converts with `to_rgba` using the chunk's stride (`datas[0].chunk().stride()`). It stores the result in a `Mutex<Option<Frame>>` with a sequence number and a `Condvar`.
+- If the ScreenCast stream is not available (portal version too old), `open` fails with `PortalError::Portal`.
+- Verify every ashpd and pipewire name against `~/.cargo/registry/src/*/ashpd-0.14.*/` and `~/.cargo/registry/src/*/pipewire-0.10.*/`. Adapt to the real API.
 
-- [ ] **Step 1:** Add to `crates/glide-input/Cargo.toml`:
-```toml
-[target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
-tokio = { workspace = true }
-```
-Verify the feature names in ashpd's Cargo.toml.
-- [ ] **Step 2:** Write `portal.rs` following the design. Add one `#[ignore = "shows the desktop permission dialog; run manually on Wayland"]` test that connects and performs a zero-length scroll (`Scroll { target: None, dx: 0, dy: 0 }` produces no commands, so use `Action::Wait`, which produces none either). Assert `input_space()` is `Some` with nonzero size. **Do not run it.**
-- [ ] **Step 3:** Export it in `lib.rs` with `#[cfg(target_os = "linux")] mod portal;` and `#[cfg(target_os = "linux")] pub use portal::PortalDriver;`.
-- [ ] **Step 4:** Run `cargo build --workspace`, `cargo test --workspace` (unit tests only), fmt, clippy, and `cargo +1.94.1 check --workspace --locked`. Commit `feat(input): Wayland input via xdg-desktop-portal RemoteDesktop (PortalDriver)`.
+- [ ] **Step 1:** Write `convert.rs` tests first (pure):
+  - RGB 2x1 with stride 8 (2 padding bytes) → 8 RGBA bytes with alpha 255;
+  - BGRx swaps R/B and sets alpha 255;
+  - a short buffer → Err.
+
+  See them fail, then implement.
+- [ ] **Step 2:** Implement `session.rs` and `frames.rs`, and gate them with `#[cfg(target_os = "linux")]`. Add one `#[ignore = "shows the desktop permission dialog; run manually on Wayland"]` test that opens a session, checks `stream_size()` is nonzero, and grabs a frame. **Do not run it.**
+- [ ] **Step 3:** Run `cargo build --workspace`, `cargo test --workspace`, fmt, clippy and the MSRV check. Commit `feat(portal): shared Wayland portal session (ScreenCast frames + RemoteDesktop input)`.
 
 ---
 
-### Task 5: Driver selection in the CLI, plus docs
+### Task 5: `PortalCapturer` and `PortalDriver` wrappers
 
 **Files:**
-- Modify: `crates/glide/src/main.rs`, `crates/glide/src/config.rs` (or a new `crates/glide/src/input.rs`), `README.md`, `CHANGELOG.md`
+- Create: `crates/glide-capture/src/portal_backend.rs` and `crates/glide-input/...`. **NO:** glide-input must not depend on glide-portal, because portal depends on input. Put both wrappers in **`crates/glide-portal/src/wrappers.rs`** instead.
+- Modify: `crates/glide-portal/Cargo.toml` (depend on glide-capture and glide-input), `crates/glide-portal/src/lib.rs`
+
+**Interfaces:**
+- Produces (Linux only), in glide-portal:
+  - `PortalCapturer { session: Arc<PortalSession> }`, which implements `glide_capture::Capturer`. It returns `Screen { frame: Frame::new(w,h,rgba)?, origin_x: 0, origin_y: 0, scale_factor: frame_w as f32 / stream_w as f32 }`.
+  - `PortalDriver { session: Arc<PortalSession> }`, which implements `glide_input::InputDriver`:
+    - `perform` → `session.run(to_portal_cmds(action)?)`, mapping errors to `InputError::Backend`;
+    - `input_space()` → `Some(session.stream_size())`.
+  - `pub fn open_portal(restore_token_file: Option<PathBuf>) -> Result<(PortalCapturer, PortalDriver), PortalError>`.
+- Tests: a unit test that `scale_factor` is computed from the frame and stream sizes, via a small pure helper `fn scale_of(frame_w: u32, stream_w: u32) -> f32`.
+
+- [ ] Steps: TDD the helper, implement, then run build/test/fmt/clippy/MSRV and commit `feat(portal): PortalCapturer + PortalDriver`.
+
+---
+
+### Task 6: Backend selection in the CLI, plus docs
+
+**Files:**
+- Modify: `crates/glide/Cargo.toml` (Linux-only dependency on glide-portal), `crates/glide/src/main.rs`, a new `crates/glide/src/backend.rs`, `README.md`, `CHANGELOG.md`
 
 **Interfaces:**
 - Produces:
-  - A pure `fn choose_input(os_linux: bool, session_type: Option<&str>, override_env: Option<&str>) -> InputKind`, with `InputKind { Enigo, Portal }`:
-    - an override of `"portal"` → Portal, and `"x11"` or `"enigo"` → Enigo;
-    - otherwise, Linux with session type `"wayland"` → Portal;
-    - everything else → Enigo.
-  - `fn make_input(kind) -> anyhow::Result<Box<dyn InputDriver>>`. Portal uses the token file `<data_dir>/glide/portal-restore-token`, and is cfg-gated to Linux. On non-Linux it falls back to Enigo.
-  - Both `glide do` (non-dry-run) and the direct `click/type/key/scroll` commands use `make_input(choose_input(...))`.
-  - When the portal is chosen, print to stderr once: `glide: Wayland detected — using the desktop remote-control portal (approve the permission dialog once)`.
+  - A pure `fn choose_backend(os_linux: bool, session_type: Option<&str>, override_env: Option<&str>) -> BackendKind`, with `BackendKind { Native, Portal }`:
+    - an override of `"portal"` → Portal; `"x11"` or `"native"` → Native;
+    - otherwise, Linux with session `"wayland"` → Portal;
+    - everything else → Native.
+    - The env var is `GLIDE_BACKEND`.
+  - `fn open_backend(kind) -> anyhow::Result<(Box<dyn Capturer>, Box<dyn InputDriver>)>`:
+    - Native = (`XcapCapturer`, `EnigoDriver`);
+    - Portal (Linux) = `open_portal(<data_dir>/glide/portal-restore-token)`;
+    - on non-Linux, Portal falls back to Native.
+  - `glide do` (real run) and the direct `click/type/key/scroll` use `open_backend`.
+  - `glide shot` uses only the capturer half. In Portal mode it opens the portal too, and the consent is remembered.
+  - In `--dry-run`, input is always `RecordingDriver`, but capture uses the chosen backend's capturer. The portal capturer needs the session, so dry-run on Wayland still opens the portal (consent).
+  - When the portal is chosen, print once: `glide: Wayland detected — using your desktop's screen-cast/remote-control portal (approve the dialog once; it is remembered)`.
 
-- [ ] **Step 1:** Write unit tests for `choose_input`, covering every branch. They must fail first.
-- [ ] **Step 2:** Implement and wire it. `--dry-run` must still never construct any real driver.
+- [ ] **Step 1:** Write unit tests for `choose_backend`, covering every branch. They must fail first.
+- [ ] **Step 2:** Implement and wire it. Agent and CLI types take `&dyn Capturer` / `&mut dyn InputDriver` from the boxes.
 - [ ] **Step 3: Docs.**
-  - README: replace the X11-only note with "X11 and Wayland (GNOME, KDE, wlroots). On Wayland, Glide uses your desktop's screenshot and remote-control portals; approve the permission dialog the first time. Set `GLIDE_INPUT=x11` to force the X11 path."
-  - Remove "Native Wayland is next" from the status callout and the roadmap row ("agent loop + Wayland done").
-  - CHANGELOG Unreleased: "Native Wayland: capture via GNOME Shell/portal/wlroots (xcap 0.10) and input via the xdg-desktop-portal RemoteDesktop session (consent once, restore token saved)."
-- [ ] **Step 4:** Run `cargo test --workspace`, fmt, clippy and the MSRV check. Commit `feat(cli): auto-select Wayland portal input; docs`.
+  - README: "X11 and Wayland (GNOME, KDE, wlroots). On Wayland, Glide uses your desktop's screen-cast and remote-control portal; approve the dialog the first time, and it is remembered. Set `GLIDE_BACKEND=x11` to force the X11 path."
+  - Linux build deps: add `libpipewire-0.3-dev` (already listed) and `libspa-0.2-dev` if the build needs it.
+  - Status callout and roadmap: the agent loop and Wayland are done (manual verification pending).
+  - CHANGELOG Unreleased: "Native Wayland via xdg-desktop-portal (ScreenCast + RemoteDesktop): one consent, remembered."
+- [ ] **Step 4:** Run `cargo test --workspace`, fmt, clippy and the MSRV check. Commit `feat(cli): auto-select Wayland portal backend; docs`.
 
-The controller does a manual run on the dev machine afterwards (GNOME Wayland) and reports the result to the user. No v0.2.0 tag is made without the user.
+The controller asks the user to do the first real run on the GNOME Wayland machine, since only a human can approve the portal dialog. No v0.2.0 tag is made without the user.
