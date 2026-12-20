@@ -108,3 +108,44 @@ fn mcp_help_lists_max_actions() {
         .success()
         .stdout(predicate::str::contains("--max-actions"));
 }
+
+/// `glide mcp` must write nothing but JSON-RPC frames to stdout, and must
+/// exit once the client closes stdin. Runs headless: DISPLAY/WAYLAND_DISPLAY
+/// are removed so the desktop worker fails to open (tools/list never needs it).
+#[test]
+fn mcp_stdout_is_protocol_only_and_lists_tools() {
+    let tmp = std::env::temp_dir().join(format!("glide-mcp-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let input = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let out = glide()
+        .args(["--dry-run", "mcp"])
+        .env("GLIDE_BACKEND", "x11")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("XDG_CONFIG_HOME", tmp.join("config"))
+        .env("XDG_DATA_HOME", tmp.join("data"))
+        .env("HOME", &tmp)
+        .write_stdin(input)
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "status {:?}\n{stderr}", out.status);
+    let mut tools = None;
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("non-JSON stdout line {line:?}: {e}\n{stderr}"));
+        if v["id"] == 2 {
+            tools = v["result"]["tools"].as_array().map(|a| a.len());
+        }
+    }
+    assert_eq!(tools, Some(7), "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
