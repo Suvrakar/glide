@@ -106,6 +106,8 @@ fn a_primary_click_after_the_delay_allows() {
 
 #[test]
 fn a_click_before_the_delay_does_nothing() {
-    let answers = click_allow(Instant::now());
+    // Shown "in the future": `elapsed()` saturates to zero, so the delay can
+    // never have passed, however slow the test machine is.
+    let answers = click_allow(Instant::now() + Duration::from_secs(3600));
     assert!(answers.iter().all(|a| a.is_none()), "{answers:?}");
 }
