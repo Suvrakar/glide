@@ -897,22 +897,20 @@ async fn normalized_element_list_is_in_0_1000() {
 
 #[tokio::test]
 async fn third_identical_action_in_a_row_is_not_executed() {
-    let down = r#"{"thought":"next page","action":{"type":"key","combo":"pagedown"}}"#;
-    let model = Scripted::new(&[down, down, down, CLICK, DONE]);
+    let model = Scripted::new(&[CLICK, CLICK, CLICK, DONE]);
     let mut h = Harness::new(vec![]);
     assert_eq!(
         h.run(&model, 10).await.unwrap(),
         Outcome::Done("all good".into())
     );
-    // Two page-downs run, the third is refused, then the click runs.
-    assert_eq!(h.input.performed.len(), 3, "{:?}", h.input.performed);
-    assert_eq!(h.steps.len(), 5);
+    // Two clicks run, the third is refused.
+    assert_eq!(h.input.performed.len(), 2, "{:?}", h.input.performed);
+    assert_eq!(h.steps.len(), 4);
     assert_eq!(h.steps[2].step, 3);
     assert_eq!(h.steps[2].decision, "not executed");
     assert!(h.steps[2]
         .result
         .contains("repeated the same action 3 times"));
-    assert!(matches!(h.input.performed[2], Action::Click { .. }));
     // The model is told on its next turn.
     let reqs = model.requests.lock().unwrap();
     let fourth = first_text(&reqs[3]);
@@ -922,6 +920,22 @@ async fn third_identical_action_in_a_row_is_not_executed() {
         ),
         "{fourth}"
     );
+}
+
+#[tokio::test]
+async fn scrolling_waiting_and_navigation_keys_may_repeat() {
+    let down = r#"{"thought":"next page","action":{"type":"key","combo":"pagedown"}}"#;
+    let back = r#"{"thought":"previous field","action":{"type":"key","combo":"shift+tab"}}"#;
+    let scroll = r#"{"thought":"more","action":{"type":"scroll","target":{"kind":"point","x":640,"y":360},"dx":0,"dy":3}}"#;
+    let wait = r#"{"thought":"loading","action":{"type":"wait","ms":1}}"#;
+    let model = Scripted::new(&[
+        down, down, down, back, back, back, scroll, scroll, scroll, wait, wait, wait, DONE,
+    ]);
+    let mut h = Harness::new(vec![]);
+    h.run(&model, 20).await.unwrap();
+    // Waits are handled by the engine; everything else reached the driver.
+    assert_eq!(h.input.performed.len(), 9, "{:?}", h.input.performed);
+    assert!(h.steps[..12].iter().all(|r| r.decision == "allowed"));
 }
 
 #[tokio::test]

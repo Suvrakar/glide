@@ -46,11 +46,40 @@ impl Default for AgentOptions {
     }
 }
 
-/// The same proposed action this many times in a row is not executed.
+/// The same proposed action this many times in a row is not executed
+/// (scroll, wait and navigation keys excepted).
 pub const MAX_REPEATS: usize = 3;
 /// `StepRecord::result` of a refused repeat, fed back to the model.
 pub const REPEAT_FEEDBACK: &str =
     "You repeated the same action 3 times without progress; try a different approach or reply done.";
+
+/// Actions that legitimately repeat (scrolling, waiting, paging through
+/// with navigation keys, optionally with Shift): exempt from the repeat guard.
+fn repeat_ok(a: &Action) -> bool {
+    use glide_core::Key;
+    match a {
+        Action::Scroll { .. } | Action::Wait { .. } => true,
+        Action::Key { combo } => {
+            combo.iter().any(|k| *k != Key::Shift)
+                && combo.iter().all(|k| {
+                    matches!(
+                        k,
+                        Key::Up
+                            | Key::Down
+                            | Key::Left
+                            | Key::Right
+                            | Key::PageUp
+                            | Key::PageDown
+                            | Key::Home
+                            | Key::End
+                            | Key::Tab
+                            | Key::Shift
+                    )
+                })
+        }
+        _ => false,
+    }
+}
 
 /// `StepRecord::decision` of a step the policy allowed and ran.
 pub const DECISION_ALLOWED: &str = "allowed";
@@ -397,7 +426,7 @@ impl Agent<'_> {
                 _ => 1,
             };
             last = Some((json, repeats));
-            if repeats >= MAX_REPEATS {
+            if repeats >= MAX_REPEATS && !repeat_ok(&action) {
                 let rec = StepRecord::new(step, thought, action, "not executed", REPEAT_FEEDBACK);
                 history.push((rec.clone(), said));
                 self.report(rec, "repeated action");
