@@ -4,7 +4,7 @@ Thanks for helping! Contributions are very welcome, especially platform testing 
 
 ## Dev setup
 
-1. Install Rust via <https://rustup.rs>. The repo pins its toolchain in `rust-toolchain.toml`; the minimum supported Rust version is 1.94.1.
+1. Install Rust via <https://rustup.rs>. `rust-toolchain.toml` selects stable Rust with rustfmt and clippy; the minimum supported Rust version (checked in CI) is 1.94.1.
 2. **Linux:** install the build dependencies (the same list CI uses in `.github/workflows/ci.yml`):
 
    ```bash

@@ -214,7 +214,7 @@ Safety:
 ## Contributing
 
 Contributions are very welcome, especially platform testing (Windows, macOS, Wayland), model providers and example skills.
-See [CONTRIBUTING.md](CONTRIBUTING.md). The full design is in [`docs/superpowers/specs`](docs/superpowers/specs).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md); report security issues privately as described in [SECURITY.md](SECURITY.md). The full design is in [`docs/superpowers/specs`](docs/superpowers/specs).
 
 If Glide looks useful, **please ⭐ star the repo**. It helps more people find the project.
 

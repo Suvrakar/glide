@@ -8,6 +8,7 @@
 - **Breaking:** action JSON keys are strings (`"combo": ["ctrl","s"]` or `"ctrl+s"`); click `button`/`count` are optional.
 - Native Wayland via xdg-desktop-portal (ScreenCast + RemoteDesktop): one consent, remembered. Auto-selected on Wayland; override with `GLIDE_BACKEND=x11|portal`.
 - MSRV is now Rust 1.94.1.
+- Release workflow (Linux x86_64, Windows x86_64, macOS arm64/x86_64 binaries + `SHA256SUMS` on `v*` tags), `install.sh` / `install.ps1` one-line installers with checksum verification, mdBook docs site (`docs/book`, deployed to GitHub Pages), issue/PR templates, `SECURITY.md` and `CODE_OF_CONDUCT.md`.
 - `glide mcp`: MCP stdio server (screenshot, click, type, key, scroll, drag, wait) for Claude Code, Codex and Cursor, with the same policy, desktop-dialog confirmation, action cap and audit log as `glide do`.
 
 ## 0.1.0 — 2026-12-18
