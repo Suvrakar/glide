@@ -50,11 +50,11 @@ pub const MAX_DECLINES: u32 = 3;
 /// Longest action JSON (after stripping invisibles) that may be shown in a dialog.
 pub const MAX_CONFIRM_JSON: usize = 350;
 
-const GONE: &str = "desktop worker stopped";
+pub(crate) const GONE: &str = "desktop worker stopped";
 const BUSY: &str = "busy: too many pending desktop requests; wait for earlier calls to finish";
 const LOCKED: &str = "too many declined actions; restart glide mcp to continue";
 const TOO_LONG: &str = "denied: action too long to confirm safely; split it into smaller steps";
-const CANCELLED: &str = "cancelled by client";
+pub(crate) const CANCELLED: &str = "cancelled by client";
 
 impl WorkerHandle {
     /// Spawns the worker thread; `make` runs on that thread.

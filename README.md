@@ -172,7 +172,7 @@ Safety:
 - Risky steps show a desktop dialog that only you can answer; it shows the exact action first and the client's description last, in «quotes». An unanswered dialog closes after 120 s and the step is denied. Actions too long to show in full (e.g. long `type_text`) are denied; split them into smaller steps. On Linux, install zenity for confirmations: `sudo apt install zenity`. Without it, risky steps are denied (kdialog is not used because it can't default to No).
 - The `intent` text comes from the MCP client and is self-reported. Glide's risk heuristic looks at it, so a malicious or careless client can describe a risky step innocently, and steps that don't match the heuristic run without a dialog (up to the action cap). Only connect clients you trust, and keep `--max-actions` low.
 - After 3 declined or denied steps in a row, Glide refuses every further action until you restart `glide mcp`. There are also at most 50 confirmation dialogs per session.
-- If the client cancels a call or disconnects, queued steps are dropped, not run.
+- If the client cancels a call (MCP `notifications/cancelled`) before Glide starts it, the call returns "cancelled by client" and the step is skipped: no dialog, no input. A step already showing its dialog or being performed is not interrupted. When the client disconnects, `glide mcp` exits and any still-queued steps are never run.
 - There is a per-session action cap (`--max-actions`, default 200).
 - Every action is written to the audit log (path printed on stderr at start; Glide warns if it can't create one).
 - `glide --dry-run mcp` records inputs without performing them (screenshots are still real; on Wayland this shows a screen-share prompt). Confirmation dialogs are still shown in a dry run.

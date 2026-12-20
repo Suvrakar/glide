@@ -42,4 +42,5 @@ toml = "1"
 directories = "6"
 ctrlc = "3"
 embed-manifest = "1.5"
+tokio-util = "0.7"
 rmcp = { version = "3.16", features = ["server", "transport-io", "macros"] }
