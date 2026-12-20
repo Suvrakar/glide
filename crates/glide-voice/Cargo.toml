@@ -1,0 +1,26 @@
+[package]
+name = "glide-voice"
+description = "Local push-to-talk speech-to-text (whisper.cpp) for the Glide desktop agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Real microphone capture via cpal (Linux: needs libasound2-dev to build).
+mic = ["dep:cpal"]
+# Local transcription via whisper.cpp (needs cmake and a C++ compiler to build).
+whisper = ["dep:whisper-rs"]
+
+[dependencies]
+glide-safety.workspace = true
+thiserror.workspace = true
+hound.workspace = true
+cpal = { workspace = true, optional = true }
+whisper-rs = { workspace = true, optional = true }
+
+[dev-dependencies]
+wiremock.workspace = true
