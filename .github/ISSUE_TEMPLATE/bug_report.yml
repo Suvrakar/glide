@@ -1,0 +1,76 @@
+name: Bug report
+description: Something in Glide doesn't work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Security problems** (e.g. a way around a confirmation): please don't file them here, report them privately as described in SECURITY.md.
+        Screenshots and audit logs can contain private information. Review them before attaching.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you run, what did you expect, and what happened instead?
+      placeholder: |
+        I ran `glide do "..." --provider ollama` and expected ..., but ...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Glide version
+      description: Output of `glide --version`, or the commit you built from.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (X11)
+        - Linux (Wayland, GNOME)
+        - Linux (Wayland, KDE)
+        - Linux (Wayland, other)
+        - Windows
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: os-details
+    attributes:
+      label: OS / desktop details
+      placeholder: "Ubuntu 24.04, GNOME 46 / Windows 11 23H2 / macOS 15.2"
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - glide do (agent loop)
+        - glide mcp (MCP server)
+        - Low-level commands (shot, click, type, key, scroll)
+        - Model provider
+        - Installer / release binary
+        - Docs
+        - Other
+  - type: input
+    id: provider
+    attributes:
+      label: Model provider and model (if relevant)
+      placeholder: "ollama / qwen2.5vl:7b"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and output
+      description: Terminal output and relevant audit log lines (redact anything private).
+      render: shell
