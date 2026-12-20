@@ -1245,7 +1245,10 @@ dependencies = [
 name = "glide-skills"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "glide-capture",
  "glide-core",
+ "image",
  "serde",
  "serde_norway",
  "thiserror",

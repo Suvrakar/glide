@@ -10,6 +10,9 @@ authors.workspace = true
 
 [dependencies]
 glide-core.workspace = true
+glide-capture.workspace = true
+image.workspace = true
+base64.workspace = true
 serde.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true
