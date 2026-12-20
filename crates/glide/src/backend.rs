@@ -29,10 +29,24 @@ pub fn choose_backend(
     }
 }
 
+/// Warning for a `GLIDE_BACKEND` value [`choose_backend`] does not know (it
+/// then falls back to the automatic choice). Empty counts as unset.
+pub fn override_warning(override_env: Option<&str>) -> Option<String> {
+    match override_env {
+        None | Some("") | Some("portal") | Some("x11") | Some("native") => None,
+        Some(v) => Some(format!(
+            "glide: ignoring unknown GLIDE_BACKEND={v} (use x11 or portal)"
+        )),
+    }
+}
+
 /// Backend for this process, from the environment.
 pub fn detect() -> BackendKind {
     let session = std::env::var("XDG_SESSION_TYPE").ok();
     let over = std::env::var("GLIDE_BACKEND").ok();
+    if let Some(w) = override_warning(over.as_deref()) {
+        eprintln!("{w}");
+    }
     let kind = choose_backend(
         cfg!(target_os = "linux"),
         session.as_deref(),
@@ -107,6 +121,18 @@ mod tests {
         assert_eq!(choose_backend(true, Some("x11"), None), Native);
         assert_eq!(choose_backend(true, None, None), Native);
         assert_eq!(choose_backend(false, Some("wayland"), None), Native);
+        // An unknown override falls back to the auto choice (with a warning).
         assert_eq!(choose_backend(true, Some("wayland"), Some("bogus")), Portal);
+    }
+
+    #[test]
+    fn unknown_override_warns() {
+        assert_eq!(
+            override_warning(Some("bogus")).as_deref(),
+            Some("glide: ignoring unknown GLIDE_BACKEND=bogus (use x11 or portal)")
+        );
+        for ok in [None, Some(""), Some("x11"), Some("native"), Some("portal")] {
+            assert_eq!(override_warning(ok), None, "{ok:?}");
+        }
     }
 }

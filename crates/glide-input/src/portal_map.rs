@@ -104,7 +104,14 @@ pub fn to_portal_cmds(action: &Action) -> Result<Vec<PortalCmd>, InputError> {
             }
         }
         Action::Type { text } => {
+            let mut prev = None;
             for c in text.chars() {
+                // "\r\n" is one line break: press Return once.
+                let crlf = c == '\n' && prev == Some('\r');
+                prev = Some(c);
+                if crlf {
+                    continue;
+                }
                 let sym = keysym_for_char(c);
                 v.push(PortalCmd::Keysym { sym, pressed: true });
                 v.push(PortalCmd::Keysym {
@@ -187,6 +194,29 @@ mod tests {
         assert_eq!(keysym_for_char('é'), 0xe9);
         assert_eq!(keysym_for_char('€'), 0x0100_20ac);
         assert_eq!(keysym_for_char('\n'), 0xff0d);
+    }
+
+    fn keysyms(text: &str) -> Vec<i32> {
+        to_portal_cmds(&Action::Type { text: text.into() })
+            .unwrap()
+            .into_iter()
+            .filter_map(|c| match c {
+                PortalCmd::Keysym { sym, pressed: true } => Some(sym),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn type_newline_presses_return() {
+        assert_eq!(keysyms("a\nb"), vec![0x61, 0xff0d, 0x62]);
+    }
+
+    #[test]
+    fn type_crlf_presses_one_return() {
+        assert_eq!(keysyms("a\r\nb"), vec![0x61, 0xff0d, 0x62]);
+        assert_eq!(keysyms("\r\r\n"), vec![0xff0d, 0xff0d]);
+        assert_eq!(keysyms("\n\n"), vec![0xff0d, 0xff0d]);
     }
 
     #[test]

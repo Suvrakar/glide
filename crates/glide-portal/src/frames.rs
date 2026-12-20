@@ -126,6 +126,28 @@ impl FrameStore {
     }
 }
 
+/// What a PipeWire stream state change means for the [`FrameStore`].
+#[derive(Debug, PartialEq)]
+enum StateReport {
+    /// The stream ended after it had started: sticky (`set_stopped`).
+    Stopped(String),
+    /// The stream failed before it started streaming (`set_error`), so
+    /// `open` reports this message instead of a generic first-frame timeout.
+    Error(String),
+}
+
+fn classify_state(old: &StreamState, new: &StreamState) -> Option<StateReport> {
+    let started = matches!(old, StreamState::Streaming | StreamState::Paused);
+    match new {
+        StreamState::Error(msg) if started => Some(StateReport::Stopped(msg.clone())),
+        StreamState::Error(msg) => Some(StateReport::Error(msg.clone())),
+        StreamState::Unconnected if started => {
+            Some(StateReport::Stopped("stream disconnected".into()))
+        }
+        _ => None,
+    }
+}
+
 /// Whether a buffer chunk carries pixels worth converting.
 fn chunk_is_usable(size: u32, flags_corrupted: bool) -> bool {
     size > 0 && !flags_corrupted
@@ -234,16 +256,10 @@ fn run(
             }
             let _ = user_data.format.parse(param);
         })
-        .state_changed(move |_, _, old, new| {
-            // Errors before streaming started are reported by `connect`/open.
-            let started = matches!(old, StreamState::Streaming | StreamState::Paused);
-            match new {
-                StreamState::Error(msg) if started => state_store.set_stopped(msg),
-                StreamState::Unconnected if started => {
-                    state_store.set_stopped("stream disconnected".into())
-                }
-                _ => {}
-            }
+        .state_changed(move |_, _, old, new| match classify_state(&old, &new) {
+            Some(StateReport::Stopped(msg)) => state_store.set_stopped(msg),
+            Some(StateReport::Error(msg)) => state_store.set_error(msg),
+            None => {}
         })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -434,6 +450,26 @@ mod tests {
         let err = store.wait_newer(0, Duration::from_secs(5)).err().unwrap();
         assert_eq!(err, "screen sharing stopped: node removed");
         assert!(store.wait_newer(1, Duration::from_millis(5)).is_err());
+    }
+
+    #[test]
+    fn state_errors_before_streaming_are_recorded_not_dropped() {
+        use StreamState::*;
+        assert_eq!(
+            classify_state(&Connecting, &Error("no node".into())),
+            Some(StateReport::Error("no node".into()))
+        );
+        assert_eq!(
+            classify_state(&Streaming, &Error("gone".into())),
+            Some(StateReport::Stopped("gone".into()))
+        );
+        assert_eq!(
+            classify_state(&Paused, &Unconnected),
+            Some(StateReport::Stopped("stream disconnected".into()))
+        );
+        assert_eq!(classify_state(&Connecting, &Unconnected), None);
+        assert_eq!(classify_state(&Connecting, &Paused), None);
+        assert_eq!(classify_state(&Paused, &Streaming), None);
     }
 
     #[test]
