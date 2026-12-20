@@ -14,6 +14,8 @@ pub enum MouseButton {
 pub struct ElementRef {
     pub role: String,
     pub name: String,
+    /// Child indices from the window root; optional when role + name are unique.
+    #[serde(default)]
     pub path: Vec<usize>,
 }
 
@@ -204,6 +206,20 @@ mod tests {
             let back: Action = serde_json::from_str(&s).unwrap();
             assert_eq!(a, back, "round trip failed for {s}");
         }
+    }
+
+    #[test]
+    fn element_target_path_is_optional() {
+        let t: Target =
+            serde_json::from_value(json!({"kind":"element","role":"button","name":"OK"})).unwrap();
+        assert_eq!(
+            t,
+            Target::Element(ElementRef {
+                role: "button".into(),
+                name: "OK".into(),
+                path: vec![],
+            })
+        );
     }
 
     #[test]

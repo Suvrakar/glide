@@ -1119,6 +1119,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glide-a11y"
+version = "0.1.0"
+dependencies = [
+ "glide-core",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "glide-agent"
 version = "0.1.0"
 dependencies = [
