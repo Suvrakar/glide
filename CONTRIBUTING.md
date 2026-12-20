@@ -56,3 +56,5 @@ If you want to take something bigger, open an issue first so we can agree on the
 ## Releases (maintainers)
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds Linux, Windows and macOS binaries, writes `SHA256SUMS` and creates the GitHub Release that `install.sh` / `install.ps1` download from. Tags containing `-` (e.g. `v0.2.0-rc.1`) are marked as pre-releases, which the installers' "latest" lookup skips.
+
+The docs site is deployed by `.github/workflows/docs.yml` on pushes to `main`. This requires **Settings → Pages → Build and deployment → Source: GitHub Actions** in the repository; without it the deploy job fails.

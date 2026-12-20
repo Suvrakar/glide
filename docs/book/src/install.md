@@ -22,6 +22,8 @@ What the scripts do:
 2. Download it and the release's `SHA256SUMS`, and refuse to install if the hash doesn't match.
 3. Install `glide` to `~/.local/bin` (override with `GLIDE_INSTALL_DIR`), or `%LOCALAPPDATA%\glide\bin` on Windows, which is added to your user PATH.
 
+The checksum check protects against corrupted or truncated downloads, not against a compromised release: `SHA256SUMS` comes from the same GitHub release as the archive.
+
 They never use sudo or administrator rights. Other options:
 
 | Variable | Effect |
