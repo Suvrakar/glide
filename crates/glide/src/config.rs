@@ -359,6 +359,15 @@ pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> 
     })
 }
 
+/// What to do when an OpenAI-compatible endpoint has no key.
+fn missing_openai_key(base_url: &str) -> &'static str {
+    match KeyPreset::of(Provider::Openai, Some(base_url)) {
+        Some(KeyPreset::Xai) => "no API key for xAI Grok: set XAI_API_KEY, or xai under [keys] in config.toml (glide setup or the app's Settings write it)",
+        Some(_) => "no API key for OpenAI: set OPENAI_API_KEY, or openai under [keys] in config.toml (glide setup or the app's Settings write it)",
+        None => "no API key: set GLIDE_API_KEY or api_key under [model] in config.toml (OPENAI_API_KEY, XAI_API_KEY and [keys] are only used for their own providers' URLs)",
+    }
+}
+
 /// An Ollama key may only go over https, or to a loopback host.
 fn key_safe_for_ollama(base_url: &str) -> bool {
     let url = base_url.trim();
@@ -451,9 +460,7 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
     Ok(match r.provider {
         Provider::Ollama | Provider::Openai => {
             if r.provider == Provider::Openai && r.api_key.is_none() {
-                bail!(
-                    "no API key: set GLIDE_API_KEY or api_key in config.toml (OPENAI_API_KEY is only used for api.openai.com)"
-                );
+                bail!("{}", missing_openai_key(&r.base_url));
             }
             Box::new(OpenAiCompat::new(&r.base_url, r.api_key.clone(), &r.model))
         }
@@ -917,6 +924,22 @@ mod tests {
                 .api_key,
             None
         );
+    }
+
+    #[test]
+    fn missing_key_hints_name_the_right_variable() {
+        let msg = |url: Option<&str>| match build_provider(&resolve(&openai(url)).unwrap()) {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        };
+        let grok = msg(Some(XAI_BASE_URL));
+        assert!(
+            grok.contains("XAI_API_KEY") && grok.contains("[keys]"),
+            "{grok}"
+        );
+        assert!(!grok.contains("OPENAI_API_KEY"), "{grok}");
+        assert!(msg(None).contains("OPENAI_API_KEY"));
+        assert!(msg(Some("https://api.deepseek.com/v1")).contains("GLIDE_API_KEY"));
     }
 
     #[test]

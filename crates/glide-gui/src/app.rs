@@ -120,7 +120,7 @@ impl GlideApp {
     fn mic_clicked(&mut self) {
         match self.voice.phase() {
             VoicePhase::Recording => self.voice.stop(),
-            VoicePhase::Transcribing => {}
+            VoicePhase::Transcribing | VoicePhase::Cancelling => {}
             VoicePhase::Idle => {
                 self.voice_setup = self.host.voice_setup();
                 let setup = match &self.voice_setup {
@@ -173,11 +173,14 @@ impl GlideApp {
                                 self.voice.elapsed_secs()
                             ),
                         );
+                    } else if phase == VoicePhase::Cancelling {
+                        ui.spinner();
+                        ui.label("Cancelling… (the recording is discarded)");
                     } else {
                         ui.spinner();
                         ui.label("Transcribing… (on this computer)");
                     }
-                    if ui.button("Cancel").clicked() {
+                    if phase != VoicePhase::Cancelling && ui.button("Cancel").clicked() {
                         self.voice.cancel();
                     }
                 });
@@ -275,7 +278,7 @@ impl GlideApp {
     fn run_controls(&mut self, ui: &mut egui::Ui, start: impl FnOnce(&mut GlideApp)) {
         if ui
             .add_enabled(
-                controls_enabled(self.run.phase) && !self.voice.busy(),
+                controls_enabled(self.run.phase) && !self.voice.active(),
                 egui::Button::new("▶ Go").min_size([80.0, 28.0].into()),
             )
             .clicked()

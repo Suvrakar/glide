@@ -127,6 +127,9 @@ pub enum VoicePhase {
     Idle,
     Recording,
     Transcribing,
+    /// Cancelled; waiting for the voice thread to finish (the microphone
+    /// closes within a moment, a transcription in progress runs to its end).
+    Cancelling,
 }
 
 /// The 🎤 button's look for a given state.
@@ -152,6 +155,7 @@ pub fn mic_button(built: bool, unlocked: bool, phase: VoicePhase) -> MicButton {
             ),
             VoicePhase::Recording => (true, "⏹", "● Recording… click to stop"),
             VoicePhase::Transcribing => (false, "🎤", "Transcribing…"),
+            VoicePhase::Cancelling => (false, "🎤", "Cancelling…"),
         }
     };
     MicButton {
@@ -211,6 +215,11 @@ impl VoiceState {
         self.phase != VoicePhase::Idle
     }
 
+    /// Recording or transcribing (Go waits for the text).
+    pub fn active(&self) -> bool {
+        matches!(self.phase, VoicePhase::Recording | VoicePhase::Transcribing)
+    }
+
     /// Seconds since recording started.
     pub fn elapsed_secs(&self) -> u64 {
         self.started.map_or(0, |s| s.elapsed().as_secs())
@@ -252,11 +261,14 @@ impl VoiceState {
     }
 
     /// Discards the recording (or the transcription in progress).
+    /// The 🎤 button stays disabled until the thread reports Done, so two
+    /// recordings (or models) never overlap.
     pub fn cancel(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
-        self.rx = None;
-        self.phase = VoicePhase::Idle;
         self.started = None;
+        if self.rx.is_some() {
+            self.phase = VoicePhase::Cancelling;
+        }
     }
 
     /// Shows an error without starting anything.
@@ -271,8 +283,17 @@ impl VoiceState {
         };
         loop {
             match rx.try_recv() {
-                Ok(VoiceEvent::Transcribing) => self.phase = VoicePhase::Transcribing,
+                Ok(VoiceEvent::Transcribing) => {
+                    if self.phase != VoicePhase::Cancelling {
+                        self.phase = VoicePhase::Transcribing;
+                    }
+                }
                 Ok(VoiceEvent::Done(out)) => {
+                    let out = if self.phase == VoicePhase::Cancelling {
+                        None
+                    } else {
+                        out
+                    };
                     match out {
                         Some(Ok(t)) => insert_transcript(task, &t),
                         Some(Err(e)) => self.error = Some(e),
@@ -283,7 +304,9 @@ impl VoiceState {
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    self.error = Some("Voice input stopped unexpectedly".into());
+                    if self.phase != VoicePhase::Cancelling {
+                        self.error = Some("Voice input stopped unexpectedly".into());
+                    }
                     self.finish();
                     return;
                 }
@@ -596,16 +619,16 @@ mod tests {
         v.start(setup(), d, notify());
         std::thread::sleep(Duration::from_millis(400));
         v.cancel();
+        // Until the old thread reports Done, nothing new can start.
+        assert_eq!(v.phase(), VoicePhase::Cancelling);
+        assert!(!v.active(), "Go is not blocked");
+        assert!(!mic_button(true, true, v.phase()).enabled);
+        let (again, _) = endless_deps(Arc::new(AtomicBool::new(false)));
+        v.start(setup(), again, notify());
+        assert_eq!(v.phase(), VoicePhase::Cancelling, "no second mic");
+        settle(&mut v, &mut task);
         assert_eq!(v.phase(), VoicePhase::Idle);
-        for _ in 0..200 {
-            if stopped.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert!(stopped.load(Ordering::SeqCst), "the microphone is closed");
-        std::thread::sleep(Duration::from_millis(50));
-        v.poll(&mut task);
         assert_eq!(task, "typed");
         assert_eq!(v.error, None);
         assert!(calls.lock().unwrap().is_empty(), "nothing was transcribed");
@@ -626,6 +649,7 @@ mod tests {
         assert!(rec.enabled);
         assert_eq!(rec.tooltip, "● Recording… click to stop");
         assert!(!mic_button(true, true, VoicePhase::Transcribing).enabled);
+        assert!(!mic_button(true, true, VoicePhase::Cancelling).enabled);
         assert_eq!(VOICE_BUILT, cfg!(feature = "voice"));
         assert_eq!(default_deps().is_some(), VOICE_BUILT);
     }

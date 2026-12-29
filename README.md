@@ -442,9 +442,9 @@ glide voice transcribe note.wav
 glide voice devices       # pick a microphone with --device <part of its name>
 ```
 
-**In the desktop app:** click 🎤 next to the task box, speak, click again (it also stops at `max_seconds`, or on silence with `auto_stop`). The text is transcribed locally and put into the task box (appended on a new line if you already typed something), so you can edit it and press **Go** yourself: voice never starts a run. **Cancel** discards the recording. Settings shows the voice model and whether it's installed. Without the `voice` feature the button is greyed out.
-
 Glide shows what it heard and asks `Run this task? [y]es / [e]dit / [N]o`. Nothing runs unless you answer `y`; `e` lets you type the task yourself (it's shown again as `Task: "..."` and asked again). On Linux and macOS, anything typed before a question appears is discarded (on Windows, finish or clear any half-typed line first), and there is no `--yes`. The task then runs exactly like `glide do`: same confirmations, step limit and audit log, which records the confirmed text (`[voice] task: ...`).
+
+**In the desktop app:** click 🎤 next to the task box, speak, click again (it also stops at `max_seconds`, or on silence with `auto_stop`). The text is transcribed locally and put into the task box (appended on a new line if you already typed something), so you can edit it and press **Go** yourself: voice never starts a run. **Cancel** discards the recording. Settings shows the voice model and whether it's installed. Without the `voice` feature the button is greyed out.
 
 Microphone permissions: macOS asks the first time (for your terminal app). Windows: Settings → Privacy & security → Microphone → "Let desktop apps access your microphone". Linux: PipeWire and PulseAudio work through their ALSA plugins.
 
