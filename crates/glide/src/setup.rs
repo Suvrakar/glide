@@ -94,6 +94,31 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// The config provider named `name` (`provider = "…"`).
+fn provider_from_name(name: &str) -> Option<Provider> {
+    [
+        Provider::Ollama,
+        Provider::Openai,
+        Provider::Anthropic,
+        Provider::Gemini,
+    ]
+    .into_iter()
+    .find(|p| provider_name(*p).eq_ignore_ascii_case(name.trim()))
+}
+
+/// A base URL compared as an endpoint: lowercase, no trailing slash, and
+/// the provider's default URL counts as unset.
+fn endpoint_url(p: Provider, url: Option<&str>) -> Option<String> {
+    let n = |u: &str| u.trim().trim_end_matches('/').to_ascii_lowercase();
+    let default = match p {
+        Provider::Gemini => Some(glide_models::GEMINI_BASE_URL),
+        Provider::Anthropic => Some(config::ANTHROPIC_BASE_URL),
+        Provider::Openai | Provider::Ollama => default_base_url(p),
+    };
+    url.map(n)
+        .filter(|u| !u.is_empty() && default.map(n).as_deref() != Some(u))
+}
+
 /// Merges `u` into the TOML text of an existing config file (empty if none).
 /// Comments, other sections and unknown keys are kept. Invalid TOML is an
 /// error: the file is never replaced by a guess.
@@ -160,37 +185,42 @@ pub fn merge_config(existing: &str, u: &ConfigUpdate) -> Result<String> {
                 t.remove("base_url");
             }
         }
-        let same_endpoint = old_provider == provider_name(m.provider) && old_url == new_url;
+        let old = provider_from_name(&old_provider);
+        let same_endpoint = old == Some(m.provider)
+            && endpoint_url(m.provider, old_url.as_deref())
+                == endpoint_url(m.provider, new_url.as_deref());
         let old_key = non_empty(t.get("api_key").and_then(|i| i.as_str())).map(str::to_string);
         // The offline preset only allows a local Ollama.
         if m.provider != Provider::Ollama {
             t.remove("preset");
         }
+        t.remove("api_key");
+        // An old [model] key for a provider's own endpoint moves to that
+        // provider's [keys] slot (unless one is saved there), whatever the
+        // new provider is: switching never loses it.
+        let old_slot = old.and_then(|p| KeyPreset::of(p, old_url.as_deref()));
+        if let (Some(k), Some(slot)) = (&old_key, old_slot) {
+            if !has_key(&doc, slot) {
+                set_key(&mut doc, slot, &KeyChange::Set(k.clone()))?;
+            }
+        }
         match KeyPreset::of(m.provider, new_url.as_deref()) {
             // The provider's own endpoint: the key lives in [keys].
-            Some(preset) => {
-                t.remove("api_key");
-                let change = match &m.api_key {
-                    KeyChange::Set(k) if !k.trim().is_empty() => KeyChange::Set(k.clone()),
-                    KeyChange::Clear => KeyChange::Clear,
-                    // An old [model] key for this same endpoint moves to [keys]
-                    // unless one is already saved there.
-                    _ => match old_key {
-                        Some(k) if same_endpoint && !has_key(&doc, preset) => KeyChange::Set(k),
-                        _ => KeyChange::Keep,
-                    },
-                };
-                set_key(&mut doc, preset, &change)?;
-            }
-            None => match &m.api_key {
-                KeyChange::Set(k) if !k.trim().is_empty() => {
-                    t.insert("api_key", value(k.trim()));
-                }
-                KeyChange::Keep if same_endpoint => {}
-                _ => {
-                    t.remove("api_key");
-                }
+            Some(preset) => match &m.api_key {
+                KeyChange::Keep => {}
+                change => set_key(&mut doc, preset, change)?,
             },
+            // Another URL: the key stays with [model], for this URL only.
+            None => {
+                let keep = match &m.api_key {
+                    KeyChange::Set(k) if !k.trim().is_empty() => Some(k.trim().to_string()),
+                    KeyChange::Keep if same_endpoint && old_slot.is_none() => old_key,
+                    _ => None,
+                };
+                if let Some(k) = keep {
+                    table(&mut doc, "model")?.insert("api_key", value(k));
+                }
+            }
         }
     }
     for (preset, change) in &u.keys {
@@ -549,11 +579,21 @@ pub fn run_setup(
         }
     };
 
-    let old_model_key = old.model.provider == provider
-        && old_url == base_url
-        && old.model.api_key.as_deref().is_some_and(|k| !k.is_empty());
-    let has_saved_key = old_model_key
-        || KeyPreset::of(provider, base_url.as_deref()).is_some_and(|k| old.keys.get(k).is_some());
+    // The key a run would use after saving (same rules as merge_config).
+    let old_key = old.model.api_key.as_deref().is_some_and(|k| !k.is_empty());
+    let has_saved_key = match KeyPreset::of(provider, base_url.as_deref()) {
+        Some(slot) => {
+            old.keys.get(slot).is_some()
+                || (old_key && KeyPreset::of(old.model.provider, old_url.as_deref()) == Some(slot))
+        }
+        None => {
+            old_key
+                && old.model.provider == provider
+                && KeyPreset::of(old.model.provider, old_url.as_deref()).is_none()
+                && endpoint_url(provider, old_url.as_deref())
+                    == endpoint_url(provider, base_url.as_deref())
+        }
+    };
     let api_key = if provider == Provider::Ollama {
         KeyChange::Keep
     } else {
@@ -705,32 +745,50 @@ mod tests {
     }
 
     #[test]
-    fn keep_key_only_for_same_provider_and_url() {
+    fn a_key_is_only_used_for_its_own_endpoint() {
         let old = "[model]\nprovider = \"gemini\"\nmodel = \"a\"\napi_key = \"secret\"\n";
-        let same = merge_config(old, &mu(Provider::Gemini, "b", None, KeyChange::Keep)).unwrap();
-        assert!(same.contains("secret"), "{same}");
-        let other = merge_config(old, &mu(Provider::Openai, "b", None, KeyChange::Keep)).unwrap();
-        assert!(!other.contains("secret"), "{other}");
-        let moved = merge_config(
-            old,
-            &mu(
+        let key_after = |u: &ConfigUpdate| {
+            let c = config::parse(&merge_config(old, u).unwrap()).unwrap();
+            (
+                config::resolve_with(&c.model, &|_| None).unwrap().api_key,
+                c.keys.gemini,
+            )
+        };
+        let gem = Some("secret".to_string());
+        assert_eq!(
+            key_after(&mu(Provider::Gemini, "b", None, KeyChange::Keep)),
+            (gem.clone(), gem.clone())
+        );
+        // Another provider never gets it, but it stays saved for Gemini.
+        assert_eq!(
+            key_after(&mu(Provider::Openai, "b", None, KeyChange::Keep)),
+            (None, gem.clone())
+        );
+        assert_eq!(
+            key_after(&mu(
                 Provider::Gemini,
                 "b",
                 Some("https://x.example"),
-                KeyChange::Keep,
-            ),
-        )
-        .unwrap();
-        assert!(!moved.contains("secret"), "{moved}");
-        let cleared =
-            merge_config(old, &mu(Provider::Gemini, "b", None, KeyChange::Clear)).unwrap();
-        assert!(!cleared.contains("api_key"), "{cleared}");
-        let replaced = merge_config(
-            old,
-            &mu(Provider::Gemini, "b", None, KeyChange::Set("new".into())),
-        )
-        .unwrap();
-        assert!(replaced.contains("\"new\"") && !replaced.contains("secret"));
+                KeyChange::Keep
+            )),
+            (None, gem.clone())
+        );
+        assert_eq!(
+            key_after(&mu(Provider::Gemini, "b", None, KeyChange::Clear)),
+            (None, None)
+        );
+        let new = Some("new".to_string());
+        assert_eq!(
+            key_after(&mu(
+                Provider::Gemini,
+                "b",
+                None,
+                KeyChange::Set("new".into())
+            )),
+            (new.clone(), new)
+        );
+        let t = merge_config(old, &mu(Provider::Gemini, "b", None, KeyChange::Clear)).unwrap();
+        assert!(!t.contains("api_key") && !t.contains("secret"), "{t}");
     }
 
     #[test]
@@ -857,6 +915,54 @@ mod tests {
             after.api_key.as_deref(),
             Some("ds"),
             "other hosts: [model] api_key"
+        );
+    }
+
+    #[test]
+    fn upgrade_then_switch_keeps_the_old_key() {
+        // An old config with the key in [model], then a switch to Grok.
+        let old = "[model]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\nbase_url = \"https://api.openai.com/v1/\"\napi_key = \"sk-old\"\n";
+        let t = merge_config(
+            old,
+            &mu(
+                Provider::Openai,
+                "grok-4",
+                Some(config::XAI_BASE_URL),
+                KeyChange::Set("k-xai".into()),
+            ),
+        )
+        .unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(c.keys.openai.as_deref(), Some("sk-old"), "moved, not lost");
+        assert_eq!(c.keys.xai.as_deref(), Some("k-xai"));
+        assert_eq!(c.model.api_key, None);
+        // A key already in [keys] wins over the old [model] one.
+        let old2 = "[model]\nprovider = \"gemini\"\nmodel = \"g\"\napi_key = \"old\"\n[keys]\ngemini = \"newer\"\n";
+        let t = merge_config(old2, &mu(Provider::Anthropic, "c", None, KeyChange::Keep)).unwrap();
+        assert_eq!(
+            config::parse(&t).unwrap().keys.gemini.as_deref(),
+            Some("newer")
+        );
+        // A key for another URL is not moved into any slot.
+        let ds = "[model]\nprovider = \"openai\"\nmodel = \"d\"\nbase_url = \"https://api.deepseek.com/v1\"\napi_key = \"ds\"\n";
+        let t = merge_config(ds, &mu(Provider::Gemini, "g", None, KeyChange::Keep)).unwrap();
+        let c = config::parse(&t).unwrap();
+        assert_eq!(c.keys, config::KeysConfig::default());
+        assert_eq!(c.model.api_key, None);
+        // ...but kept when only the URL's spelling differs.
+        let t = merge_config(
+            ds,
+            &mu(
+                Provider::Openai,
+                "d",
+                Some("https://API.deepseek.com/v1/"),
+                KeyChange::Keep,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            config::parse(&t).unwrap().model.api_key.as_deref(),
+            Some("ds")
         );
     }
 
