@@ -38,6 +38,17 @@ glide voice devices       # then: glide listen --device <part of the name>
 
 Other flags: `--voice-model`, `--language en` (or `auto`), `--max-seconds 1-300`, `--auto-stop` (also stop after 1.5 s of silence), plus every `glide do` model flag (`--provider`, `--model`, `--base-url`, `--max-steps`, `--offline`, …). The `[voice]` config section sets defaults.
 
+### In the desktop app (🎤)
+
+In `glide gui` (a voice build), the **Do a task** tab has a 🎤 button next to the task box:
+
+1. Click 🎤: the microphone opens and "● Recording… click to stop" is shown.
+2. Click again to stop (or it stops at `[voice] max_seconds`, default 30 s, or on silence with `auto_stop = true`). **Cancel** discards the recording.
+3. "Transcribing…": whisper runs locally with the `[voice]` model; the audio is dropped right after.
+4. The cleaned transcript is put **into the task box** (replacing it if empty, otherwise on a new line). Nothing runs: read or edit it, then press **Go** as usual. All the usual confirmations apply.
+
+If the model isn't installed the app says "Voice model not installed: run `glide voice download-model base` (or open Settings)"; the Settings tab shows the model and whether it's installed. The app never downloads anything. The button is disabled while a run is active, and greyed out (with a tooltip) in builds without `--features voice`.
+
 ### What happens to what you say
 
 1. The microphone opens only after you press Enter; `● recording` is shown while it's open.

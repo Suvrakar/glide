@@ -8,7 +8,13 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# 🎤 voice input in the task box: real microphone (cpal) + local whisper.cpp.
+voice = ["glide-voice/mic", "glide-voice/whisper"]
+
 [dependencies]
+glide-voice.workspace = true
 glide-core.workspace = true
 glide-capture.workspace = true
 glide-input.workspace = true
@@ -29,3 +35,4 @@ zbus.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 glide-core.workspace = true
+glide-voice = { workspace = true, features = ["testkit"] }

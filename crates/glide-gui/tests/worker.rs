@@ -111,6 +111,7 @@ const DONE: &str = r#"{"thought":"finished","action":{"type":"done","summary":"a
 fn opts() -> WorkerOptions {
     WorkerOptions {
         hide_wait: Duration::from_secs(5),
+        can_hide: true,
     }
 }
 
@@ -278,6 +279,28 @@ fn blind_typing_after_an_answer_is_refused_until_a_click() {
     assert_eq!(performed.len(), 3, "{performed:?}");
     // The model was told why.
     assert!(host.seen.lock().unwrap()[2].contains("Focus may have changed"));
+}
+
+#[test]
+fn wayland_real_runs_never_ask_to_hide() {
+    let host = Arc::new(FakeHost {
+        replies: vec![CLICK, DONE],
+        ..FakeHost::default()
+    });
+    let wayland = WorkerOptions {
+        can_hide: false,
+        ..opts()
+    };
+    let h = start_task(host.clone(), task(false), notify(), wayland);
+    assert!(!h.hide);
+    let (kinds, end) = collect(&h.events, |_| None);
+    assert_eq!(end, RunEnd::Done("all good".into()));
+    assert!(!kinds.contains(&"hide".to_string()), "{kinds:?}");
+    assert_eq!(
+        host.performed.lock().unwrap().len(),
+        1,
+        "the real click ran"
+    );
 }
 
 #[test]
