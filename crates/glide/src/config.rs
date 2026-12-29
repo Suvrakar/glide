@@ -305,7 +305,7 @@ pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> 
     let need_model = |name: &str| {
         cfg.model.clone().ok_or_else(|| {
             anyhow!(
-                "provider {name} needs a model: pass --model <name> or set model in config.toml"
+                "provider {name} needs a model: run `glide setup`, pass --model <name>, or set model in config.toml"
             )
         })
     };
@@ -362,9 +362,9 @@ pub fn resolve_with(cfg: &ModelConfig, env: &dyn Fn(&str) -> Option<String>) -> 
 /// What to do when an OpenAI-compatible endpoint has no key.
 fn missing_openai_key(base_url: &str) -> &'static str {
     match KeyPreset::of(Provider::Openai, Some(base_url)) {
-        Some(KeyPreset::Xai) => "no API key for xAI Grok: set XAI_API_KEY, or xai under [keys] in config.toml (glide setup or the app's Settings write it)",
-        Some(_) => "no API key for OpenAI: set OPENAI_API_KEY, or openai under [keys] in config.toml (glide setup or the app's Settings write it)",
-        None => "no API key: set GLIDE_API_KEY or api_key under [model] in config.toml (OPENAI_API_KEY, XAI_API_KEY and [keys] are only used for their own providers' URLs)",
+        Some(KeyPreset::Xai) => "no API key for xAI Grok: run `glide setup` (or open Settings in `glide gui`) to add one, or set XAI_API_KEY / xai under [keys] in config.toml",
+        Some(_) => "no API key for OpenAI: run `glide setup` (or open Settings in `glide gui`) to add one, or set OPENAI_API_KEY / openai under [keys] in config.toml",
+        None => "no API key: run `glide setup` (or open Settings in `glide gui`) to add one, or set GLIDE_API_KEY / api_key under [model] in config.toml (OPENAI_API_KEY, XAI_API_KEY and [keys] are only used for their own providers' URLs)",
     }
 }
 
@@ -477,14 +477,14 @@ pub fn build_provider(r: &Resolved) -> Result<Box<dyn ModelProvider>> {
             }
             None => Box::new(
                 Claude::from_env(&r.model)
-                    .map_err(|e| anyhow!("{e}. Run `ant auth login` or set ANTHROPIC_API_KEY"))?,
+                    .map_err(|e| anyhow!("{e}. Run `glide setup` (or open Settings in `glide gui`) to add a Claude key, or `ant auth login`, or set ANTHROPIC_API_KEY"))?,
             ),
         },
         Provider::Gemini => {
             let key = r
                 .api_key
                 .clone()
-                .ok_or_else(|| anyhow!("no API key: set GLIDE_API_KEY or api_key in config.toml (GEMINI_API_KEY is only used for the default Gemini endpoint)"))?;
+                .ok_or_else(|| anyhow!("no API key for Gemini: run `glide setup` (or open Settings in `glide gui`) to add one (free key: https://aistudio.google.com/apikey), or set GEMINI_API_KEY / GLIDE_API_KEY (GEMINI_API_KEY is only used for the default Gemini endpoint)"))?;
             Box::new(Gemini::new(&r.base_url, key, &r.model))
         }
     })

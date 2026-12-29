@@ -101,6 +101,33 @@ fn do_with_missing_required_model_fails_cleanly() {
 }
 
 #[test]
+fn missing_key_points_to_glide_setup() {
+    // No key anywhere: the error must tell a new user how to add one, and fail
+    // before any screen capture or network call.
+    let cfg = std::env::temp_dir().join(format!("glide-nokey-cfg-{}.toml", std::process::id()));
+    std::fs::write(&cfg, "").unwrap();
+    glide()
+        .args([
+            "--dry-run",
+            "do",
+            "x",
+            "--provider",
+            "gemini",
+            "--model",
+            "m",
+            "--config",
+        ])
+        .arg(&cfg)
+        .env_remove("GLIDE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("glide setup"))
+        .stderr(predicate::str::contains("aistudio.google.com"));
+    let _ = std::fs::remove_file(&cfg);
+}
+
+#[test]
 fn mcp_help_lists_max_actions() {
     glide()
         .args(["mcp", "--help"])
